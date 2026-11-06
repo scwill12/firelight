@@ -15,6 +15,11 @@ public enum Typography {
     /// The title on a detail screen. Big enough to lead the page, small enough
     /// that the cover, the author and the Play button all fit above the fold.
     public static let detailTitle = Font.system(.title3, design: .serif, weight: .semibold)
+    /// The title that heads a book's own page, centred under a large cover.
+    public static let heroTitle = Font.system(.title, design: .serif, weight: .bold)
+    /// A title on a library card, where the cover is the main thing but the
+    /// name still has to be readable at a glance.
+    public static let cardTitle = Font.system(.subheadline, design: .default, weight: .semibold)
     public static let itemSubtitle = Font.system(.subheadline, design: .default)
     public static let body = Font.system(.body)
     public static let emphasisedBody = Font.system(.body, weight: .semibold)

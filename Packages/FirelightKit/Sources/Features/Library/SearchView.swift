@@ -40,8 +40,10 @@ struct SearchView: View {
                     }
                 }
             }
+            .firelightPage()
             .navigationTitle(Text(L("Search")))
             .navigationDestination(for: String.self) { ItemDetailView(itemID: $0) }
+            .navigationDestination(for: FacetSelection.self) { FacetItemsView(selection: $0) }
         }
         .searchable(text: $query, prompt: Text(L("Title, author, narrator, series")))
         .onChange(of: query) { scheduleSearch() }
@@ -63,7 +65,7 @@ struct SearchView: View {
             isSearching = true
             let found = await environment.library.search(text)
             if Task.isCancelled { return }
-            results = found
+            results = environment.library.displayed(found)
             isSearching = false
         }
     }

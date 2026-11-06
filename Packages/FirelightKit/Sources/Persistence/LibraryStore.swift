@@ -17,6 +17,10 @@ public struct LibraryItemSummary: Sendable, Hashable, Identifiable {
     public let seriesSequence: Double?
     public let genres: [String]
     public let publishedYear: String?
+    /// When the book came out, where the server knew. `addedAt` is when it
+    /// reached the shelf, which is a different question.
+    public let releasedAt: Date?
+    public let releasePrecision: PublicationDate.Precision?
     public let summary: String?
     public let duration: TimeInterval
     public let sizeBytes: Int64
@@ -60,6 +64,7 @@ public enum LibrarySort: String, Sendable, CaseIterable, Codable {
     case title
     case author
     case addedAt
+    case releaseDate
     case duration
     case progress
 }
@@ -109,6 +114,15 @@ public actor LibraryStore {
         return trimmed
     }
 
+    /// ABS keeps `publishedDate` and `publishedYear` independently, and a
+    /// hand-built library often has only the year.
+    private static func release(from metadata: ABSBookMetadata?) -> PublicationDate.Release? {
+        PublicationDate.parse(
+            publishedDate: nonEmpty(metadata?.publishedDate),
+            publishedYear: nonEmpty(metadata?.publishedYear)
+        )
+    }
+
     public func upsertItems(serverID: UUID, items: [ABSLibraryItem]) throws {
         guard !items.isEmpty else { return }
         let ids = Set(items.map(\.id))
@@ -122,6 +136,7 @@ public actor LibraryStore {
         for item in items {
             let metadata = item.media?.metadata
             let series = SeriesNameParser.parse(Self.nonEmpty(metadata?.seriesName))
+            let release = Self.release(from: metadata)
             let title = metadata?.title ?? "Untitled"
 
             if let record = byID[item.id] {
@@ -136,7 +151,10 @@ public actor LibraryStore {
                 record.seriesSequence = series.sequence
                 record.genresText = (metadata?.genres ?? []).joined(separator: ", ")
                 record.refreshSearchText()
+                record.editionKey = EditionMatching.key(title: title, author: record.author)
                 record.publishedYear = Self.nonEmpty(metadata?.publishedYear)
+                record.releasedAt = release?.date
+                record.releasePrecisionRaw = release?.precision.rawValue
                 record.summary = Self.nonEmpty(metadata?.description)
                 record.duration = item.media?.duration ?? 0
                 record.sizeBytes = item.size ?? item.media?.size ?? 0
@@ -163,6 +181,8 @@ public actor LibraryStore {
                     seriesSequence: series.sequence,
                     genresText: (metadata?.genres ?? []).joined(separator: ", "),
                     publishedYear: Self.nonEmpty(metadata?.publishedYear),
+                    releasedAt: release?.date,
+                    releasePrecisionRaw: release?.precision.rawValue,
                     summary: Self.nonEmpty(metadata?.description),
                     duration: item.media?.duration ?? 0,
                     sizeBytes: item.size ?? item.media?.size ?? 0,
@@ -286,6 +306,42 @@ public actor LibraryStore {
         ).first.map(Self.summary(from:))
     }
 
+    /// Other items that are the same book in another format.
+    ///
+    /// The key is stored so this is one indexed-style equality, not a scan with
+    /// a string comparison in Swift. Items cached before the key existed have
+    /// an empty one, so any such row is filled in first: it costs nothing once
+    /// they are all done, and it means nobody has to wait for a full refresh
+    /// to see their ebook appear.
+    public func companions(serverID: UUID, of item: LibraryItemSummary) throws -> [LibraryItemSummary] {
+        try backfillEditionKeys(serverID: serverID)
+        let key = EditionMatching.key(title: item.title, author: item.author)
+        guard !key.isEmpty else { return [] }
+        let itemID = item.id
+        return try modelContext.fetch(
+            FetchDescriptor<CachedItem>(
+                predicate: #Predicate {
+                    $0.serverID == serverID && $0.editionKey == key
+                        && $0.itemID != itemID && $0.isMissing == false
+                },
+                sortBy: [SortDescriptor(\.sortTitle)]
+            )
+        ).map(Self.summary(from:))
+    }
+
+    private func backfillEditionKeys(serverID: UUID) throws {
+        let blank = try modelContext.fetch(
+            FetchDescriptor<CachedItem>(
+                predicate: #Predicate { $0.serverID == serverID && $0.editionKey == "" }
+            )
+        )
+        guard !blank.isEmpty else { return }
+        for record in blank {
+            record.editionKey = EditionMatching.key(title: record.title, author: record.author)
+        }
+        try modelContext.save()
+    }
+
     /// Cache-first search across title, author, narrator, series and genre.
     ///
     /// Matches against the denormalised, diacritic-folded `searchText`, so
@@ -315,9 +371,9 @@ public actor LibraryStore {
         for item in items {
             switch facet {
             case .author:
-                if let author = item.author, !author.isEmpty { values.insert(author) }
+                FacetSplitting.values(of: item.author).forEach { values.insert($0) }
             case .narrator:
-                if let narrator = item.narrator, !narrator.isEmpty { values.insert(narrator) }
+                FacetSplitting.values(of: item.narrator).forEach { values.insert($0) }
             case .series:
                 if let series = item.seriesBaseName, !series.isEmpty { values.insert(series) }
             case .genre:
@@ -336,8 +392,8 @@ public actor LibraryStore {
         )
         let matched = all.filter { item in
             switch facet {
-            case .author: item.author == value
-            case .narrator: item.narrator == value
+            case .author: FacetSplitting.contains(value, in: item.author)
+            case .narrator: FacetSplitting.contains(value, in: item.narrator)
             case .series: item.seriesBaseName == value
             case .genre: item.genresText.split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == value }
             }
@@ -368,6 +424,13 @@ public actor LibraryStore {
         case .title: [SortDescriptor(\.sortTitle, order: order)]
         case .author: [SortDescriptor(\.author, order: order), SortDescriptor(\.sortTitle)]
         case .addedAt: [SortDescriptor(\.addedAt, order: descending ? .forward : .reverse)]
+        // Newest first by default. A book with no publication date sorts
+        // last, which is where an unknown belongs when the list is newest
+        // first — it is the one case where the title tiebreak does the work.
+        case .releaseDate: [
+            SortDescriptor(\.releasedAt, order: descending ? .forward : .reverse),
+            SortDescriptor(\.sortTitle),
+        ]
         case .duration: [SortDescriptor(\.duration, order: order)]
         case .progress: [SortDescriptor(\.progressFraction, order: descending ? .forward : .reverse)]
         }
@@ -391,6 +454,8 @@ public actor LibraryStore {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty },
             publishedYear: record.publishedYear,
+            releasedAt: record.releasedAt,
+            releasePrecision: record.releasePrecisionRaw.flatMap(PublicationDate.Precision.init(rawValue:)),
             summary: record.summary,
             duration: record.duration,
             sizeBytes: record.sizeBytes,

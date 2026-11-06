@@ -25,6 +25,13 @@ filter() {
 
 generate() {
   command -v xcodegen >/dev/null || { echo "xcodegen not found: brew install xcodegen"; exit 1; }
+  # The signing team comes from the environment, or failing that from a
+  # git-ignored `.firelight-team` file holding just the ID, so regenerating
+  # never strips it and a public checkout never carries it.
+  if [ -z "${FIRELIGHT_TEAM_ID:-}" ] && [ -f .firelight-team ]; then
+    FIRELIGHT_TEAM_ID="$(tr -d '[:space:]' < .firelight-team)"
+  fi
+  export FIRELIGHT_TEAM_ID="${FIRELIGHT_TEAM_ID:-}"
   xcodegen generate
 }
 

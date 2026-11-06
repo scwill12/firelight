@@ -46,6 +46,19 @@ public final class EPUBPublicationOpener {
     }
 }
 
+/// Asks the reader to turn to a place. `id` is what makes a repeat request for
+/// the same place a request, not a no-op.
+public struct NavigationRequest: Sendable, Equatable {
+    public let id = UUID()
+    public let locator: Locator
+    public let animated: Bool
+
+    public init(locator: Locator, animated: Bool = true) {
+        self.locator = locator
+        self.animated = animated
+    }
+}
+
 /// The EPUB reading surface.
 public struct EPUBReaderView: UIViewControllerRepresentable {
     private let publication: Publication
@@ -53,16 +66,22 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
     private let settings: ReaderSettings
     private let onLocatorChange: (Locator) -> Void
     private let onSelection: (String, Locator) -> Void
+    private let navigationRequest: NavigationRequest?
+    private let onTap: () -> Void
 
     public init(
         publication: Publication,
         initialLocator: Locator?,
         settings: ReaderSettings,
+        navigationRequest: NavigationRequest? = nil,
         onLocatorChange: @escaping (Locator) -> Void,
-        onSelection: @escaping (String, Locator) -> Void = { _, _ in }
+        onSelection: @escaping (String, Locator) -> Void = { _, _ in },
+        onTap: @escaping () -> Void = {}
     ) {
+        self.onTap = onTap
         self.publication = publication
         self.initialLocator = initialLocator
+        self.navigationRequest = navigationRequest
         self.settings = settings
         self.onLocatorChange = onLocatorChange
         self.onSelection = onSelection
@@ -90,8 +109,16 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
     public func updateUIViewController(_ controller: UIViewController, context: Context) {
         context.coordinator.onLocatorChange = onLocatorChange
         context.coordinator.onSelection = onSelection
+        context.coordinator.onTap = onTap
         guard let navigator = context.coordinator.navigator else { return }
         navigator.submitPreferences(Self.preferences(from: settings))
+
+        if let request = navigationRequest, request.id != context.coordinator.lastRequestID {
+            context.coordinator.lastRequestID = request.id
+            Task { @MainActor in
+                _ = await navigator.go(to: request.locator, options: NavigatorGoOptions(animated: request.animated))
+            }
+        }
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
@@ -124,6 +151,16 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
         var navigator: EPUBNavigatorViewController?
         var onLocatorChange: ((Locator) -> Void)?
         var onSelection: ((String, Locator) -> Void)?
+        var lastRequestID: UUID?
+        var onTap: (() -> Void)?
+
+        /// The book's web view takes every touch for itself, so a tap never
+        /// reached the SwiftUI gesture laid over it: the bars appeared once
+        /// at opening and could not be brought back. Readium reports taps that
+        /// were not a link, a selection or a page-edge turn.
+        public func navigator(_ navigator: VisualNavigator, didTapAt point: CGPoint) {
+            onTap?()
+        }
 
         public func navigator(_ navigator: Navigator, locationDidChange locator: Locator) {
             onLocatorChange?(locator)

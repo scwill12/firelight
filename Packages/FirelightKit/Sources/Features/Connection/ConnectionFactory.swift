@@ -1,5 +1,6 @@
 import ABSKit
 import DemoKit
+import LocalKit
 import Foundation
 
 /// Builds the clients that talk to a server, with the right headers, the right
@@ -29,7 +30,7 @@ final class ConnectionFactory {
         // library is served by the same client, decoders and screens as a real
         // server. Every other host goes over the network untouched.
         configuration.protocolClasses =
-            [DemoURLProtocol.self] + (configuration.protocolClasses ?? [])
+            [DemoURLProtocol.self, DeviceLibraryURLProtocol.self] + (configuration.protocolClasses ?? [])
         self.session = URLSession(configuration: configuration, delegate: pinningDelegate, delegateQueue: nil)
     }
 
@@ -64,7 +65,7 @@ final class ConnectionFactory {
             customHeaders: headers,
             timeout: 3,
             sessionDelegate: pinningDelegate,
-            extraProtocolClasses: [DemoURLProtocol.self]
+            extraProtocolClasses: [DemoURLProtocol.self, DeviceLibraryURLProtocol.self]
         )
     }
 
@@ -102,7 +103,7 @@ final class ConnectionFactory {
             customHeaders: headers,
             timeout: 3,
             sessionDelegate: pinningDelegate,
-            extraProtocolClasses: [DemoURLProtocol.self]
+            extraProtocolClasses: [DemoURLProtocol.self, DeviceLibraryURLProtocol.self]
         )
     }
 }

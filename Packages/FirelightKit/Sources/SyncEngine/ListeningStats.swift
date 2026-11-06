@@ -117,6 +117,8 @@ public struct ListeningStatsCalculator: Sendable {
             start = calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: now)) ?? now
         case .year:
             start = calendar.date(byAdding: .year, value: -1, to: calendar.startOfDay(for: now)) ?? now
+        case .allTime:
+            start = .distantPast
         case .calendarYear(let year):
             var components = DateComponents()
             components.year = year
@@ -139,19 +141,44 @@ public struct ListeningStatsCalculator: Sendable {
         case month
         case year
         case calendarYear(Int)
+        /// Everything ever recorded. Achievements count against this rather
+        /// than a chosen window: you do not un-earn a streak by switching the
+        /// chart to "this month".
+        case allTime
     }
 }
 
-/// Decides whether the Year in Books recap is available.
+/// The Year in Books recap.
 ///
-/// December only, as the spec says — a year-in-review in March is a review of
-/// nothing.
+/// Any year can be looked at whenever you like — a recap you can only reach
+/// in December is one most people never see, and last year's is still worth
+/// reading in March. December is when the app brings it up unasked, which is
+/// what the timing was really for.
 public enum YearInBooks {
-    public static func isAvailable(on date: Date = .now, calendar: Calendar = .current) -> Bool {
+    /// Whether to put the recap in front of the listener rather than wait to
+    /// be asked. December only.
+    public static func isPrompted(on date: Date = .now, calendar: Calendar = .current) -> Bool {
         calendar.component(.month, from: date) == 12
     }
 
     public static func year(on date: Date = .now, calendar: Calendar = .current) -> Int {
         calendar.component(.year, from: date)
+    }
+
+    /// The years worth offering, newest first.
+    ///
+    /// Everything from the first year with listening in it up to this one. A
+    /// listener with no history yet still gets this year, so the screen has
+    /// something to show rather than an empty picker.
+    public static func selectableYears(
+        firstListening: Date?,
+        on date: Date = .now,
+        calendar: Calendar = .current
+    ) -> [Int] {
+        let thisYear = calendar.component(.year, from: date)
+        guard let firstListening else { return [thisYear] }
+        let firstYear = calendar.component(.year, from: firstListening)
+        guard firstYear < thisYear else { return [thisYear] }
+        return Array((firstYear...thisYear).reversed())
     }
 }

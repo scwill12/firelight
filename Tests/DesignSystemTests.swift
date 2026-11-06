@@ -48,17 +48,34 @@ struct WCAGTests {
 
     @Test("Every palette pairing the app ships meets AA in both appearances")
     func paletteMeetsAA() {
-        // Light
-        let lightBackground = RGBColor(r: 0.98, g: 0.97, b: 0.95)
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 0.10, g: 0.09, b: 0.08), background: lightBackground))
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 0.36, g: 0.34, b: 0.32), background: lightBackground))
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 0.72, g: 0.13, b: 0.10), background: lightBackground))
+        // Read from the palette itself. This test used to hold its own copy
+        // of every value, so warming the page colour would have left it
+        // checking a background the app no longer draws.
+        let page = Palette.Ink.background
+        for ink in Palette.Ink.textOnBackground {
+            #expect(
+                WCAG.meetsAA(foreground: ink.light, background: page.light),
+                "\(ink.name) fails AA on the light page"
+            )
+            #expect(
+                WCAG.meetsAA(foreground: ink.dark, background: page.dark),
+                "\(ink.name) fails AA on the dark page"
+            )
+        }
+    }
 
-        // Dark
-        let darkBackground = RGBColor(r: 0.06, g: 0.06, b: 0.07)
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 0.96, g: 0.95, b: 0.93), background: darkBackground))
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 0.70, g: 0.68, b: 0.66), background: darkBackground))
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 1.0, g: 0.42, b: 0.37), background: darkBackground))
-        #expect(WCAG.meetsAA(foreground: RGBColor(r: 0.95, g: 0.82, b: 0.40), background: darkBackground))
+    @Test("The accent clears AA for large text, which is all it is used for")
+    func accentMeetsLargeTextAA() {
+        let page = Palette.Ink.background
+        for ink in Palette.Ink.largeTextOnBackground {
+            #expect(
+                WCAG.meetsAA(foreground: ink.light, background: page.light, largeText: true),
+                "\(ink.name) fails large-text AA on the light page"
+            )
+            #expect(
+                WCAG.meetsAA(foreground: ink.dark, background: page.dark, largeText: true),
+                "\(ink.name) fails large-text AA on the dark page"
+            )
+        }
     }
 }

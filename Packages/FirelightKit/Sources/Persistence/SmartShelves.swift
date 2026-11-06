@@ -4,6 +4,7 @@ public enum SmartShelfKind: String, Sendable, Hashable, CaseIterable, Codable {
     case recentlyPlayed
     case nextInSeries
     case unfinishedSeries
+    case newReleases
     case recentlyAdded
     case abandoned
     case shortListens
@@ -31,15 +32,26 @@ public struct SmartShelfBuilder: Sendable {
     public var abandonedAfter: TimeInterval
     /// "Short listens" ceiling.
     public var shortListenCeiling: TimeInterval
+    /// How far back a publication date still counts as a new release.
+    public var newReleaseWindow: TimeInterval
+    /// How far *forward* one does. Publication dates are entered by hand and
+    /// by scrapers, so a date a little in the future is usually a book that
+    /// comes out this month — but a date years ahead is junk, and without a
+    /// ceiling it would sit at the top of this shelf forever.
+    public var newReleaseLookahead: TimeInterval
     public var maxItemsPerShelf: Int
 
     public init(
         abandonedAfter: TimeInterval = 30 * 24 * 3600,
         shortListenCeiling: TimeInterval = 5 * 3600,
+        newReleaseWindow: TimeInterval = 365 * 24 * 3600,
+        newReleaseLookahead: TimeInterval = 30 * 24 * 3600,
         maxItemsPerShelf: Int = 20
     ) {
         self.abandonedAfter = abandonedAfter
         self.shortListenCeiling = shortListenCeiling
+        self.newReleaseWindow = newReleaseWindow
+        self.newReleaseLookahead = newReleaseLookahead
         self.maxItemsPerShelf = maxItemsPerShelf
     }
 
@@ -62,6 +74,7 @@ public struct SmartShelfBuilder: Sendable {
             (.recentlyPlayed, recentlyPlayed(from: available, excluding: hero)),
             (.nextInSeries, nextInSeries),
             (.unfinishedSeries, unfinishedSeries(from: available, excluding: nextIDs)),
+            (.newReleases, newReleases(from: available, now: now)),
             (.recentlyAdded, recentlyAdded(from: available)),
             (.abandoned, abandoned(from: available, now: now)),
             (.shortListens, shortListens(from: available)),
@@ -126,6 +139,32 @@ public struct SmartShelfBuilder: Sendable {
             }
         }
         return result.sorted { $0.sortTitle.localizedStandardCompare($1.sortTitle) == .orderedAscending }
+    }
+
+    /// Books that came out recently — by their own publication date, not by
+    /// when the file reached the server.
+    ///
+    /// The two are routinely months or decades apart: ripping a shelf of
+    /// paperbacks adds a hundred books at once, none of them new. This is the
+    /// shelf that answers "has anything I follow just come out?", and it is
+    /// the reason the cache carries `releasedAt` at all.
+    public func newReleases(from items: [LibraryItemSummary], now: Date = .now) -> [LibraryItemSummary] {
+        let earliest = now.addingTimeInterval(-newReleaseWindow)
+        let latest = now.addingTimeInterval(newReleaseLookahead)
+        return items
+            .filter { !$0.isFinished }
+            .compactMap { item -> (item: LibraryItemSummary, released: Date)? in
+                guard let released = item.releasedAt,
+                      released >= earliest, released <= latest
+                else { return nil }
+                return (item, released)
+            }
+            .sorted {
+                $0.released == $1.released
+                    ? $0.item.sortTitle.localizedStandardCompare($1.item.sortTitle) == .orderedAscending
+                    : $0.released > $1.released
+            }
+            .map(\.item)
     }
 
     func recentlyAdded(from items: [LibraryItemSummary]) -> [LibraryItemSummary] {

@@ -8,6 +8,9 @@ struct StatsView: View {
     @Environment(AppEnvironment.self) private var environment
     @State private var period: ListeningStatsCalculator.Period = .week
     @State private var stats: ListeningStats?
+    @State private var earned: Set<Achievement.Kind> = []
+    @State private var lifetimeStats: ListeningStats?
+    @State private var recapYears: [Int] = [YearInBooks.year()]
     @State private var isLoading = true
 
     var body: some View {
@@ -55,6 +58,10 @@ struct StatsView: View {
                             "\(best.date.formatted(date: .abbreviated, time: .omitted)) · \(Format.duration(best.seconds))")
                     }
                 }
+
+                if let lifetimeStats {
+                    AchievementsView(earned: earned, stats: lifetimeStats)
+                }
             } else {
                 Section {
                     Text(L("Nothing listened to in this period yet."))
@@ -62,18 +69,21 @@ struct StatsView: View {
                 }
             }
 
-            if YearInBooks.isAvailable() {
-                Section {
+            Section {
+                ForEach(recapYears, id: \.self) { year in
                     NavigationLink {
-                        YearInBooksView(year: YearInBooks.year())
+                        YearInBooksView(year: year)
                     } label: {
-                        Label(L("Your Year in Books"), systemImage: "sparkles")
+                        Label(L("\(String(year)) in Books"), systemImage: "sparkles")
                     }
-                } footer: {
-                    Text(L("Available through December."))
                 }
+            } header: {
+                Text(L("Your Year in Books"))
+            } footer: {
+                Text(L("Any year, whenever you like. In December Firelight will bring up the new one."))
             }
         }
+        .firelightPage()
         .navigationTitle(Text(L("Stats")))
         .navigationBarTitleDisplayMode(.inline)
         .task(id: PeriodChoice(period)) { await load() }
@@ -91,6 +101,15 @@ struct StatsView: View {
     private func load() async {
         isLoading = true
         stats = await environment.sync.stats(for: period)
+        // Achievements count against everything ever listened to, not the
+        // chosen period: switching the chart to "this month" must not take a
+        // streak away.
+        if let lifetime = await environment.sync.stats(for: .allTime) {
+            let sessions = await environment.sync.sessions(since: .distantPast)
+            earned = Achievement.earned(stats: lifetime, sessions: sessions)
+            lifetimeStats = lifetime
+            recapYears = YearInBooks.selectableYears(firstListening: sessions.last?.startedAt)
+        }
         isLoading = false
     }
 

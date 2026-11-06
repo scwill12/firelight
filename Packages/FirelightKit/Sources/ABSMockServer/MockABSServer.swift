@@ -22,6 +22,9 @@ public final class MockABSServer: @unchecked Sendable {
         public var failEverythingWith: Int?
         /// A header the server insists on, as a reverse proxy would.
         public var requiredHeader: (name: String, value: String)?
+        /// An account without the `update`/`delete` permissions, which is what
+        /// a plain invited user is: collection edits answer 403.
+        public var collectionEditsAreForbidden = false
         public init() {}
     }
 
@@ -34,6 +37,9 @@ public final class MockABSServer: @unchecked Sendable {
     private var _localSessions: [[String: Any]] = []
     private var _progressUpdates: [[String: Any]] = []
     private var _mediaProgress: [[String: Any]] = []
+    private var _playlists: [[String: Any]] = []
+    private var _collections: [[String: Any]] = []
+    private var _nextListID = 1
 
     public let host: String
     /// The sub-path the server is hosted under, e.g. `/abs`. Empty for root.
@@ -165,10 +171,159 @@ public final class MockABSServer: @unchecked Sendable {
                     return MockHTTPResponse(status: 200, headers: [:], body: Data())
                 }
             }
-            if request.method == "GET", request.path.hasPrefix("/api/me/bookmarks/") {
-                return authenticated(request) { .jsonArray(status: 200, array: []) }
+            if request.path.hasPrefix("/api/playlists") || request.path.hasPrefix("/api/collections") {
+                return authenticated(request) { self.listRoute(request) }
+            }
+            if request.method == "GET", request.path.hasPrefix("/api/me/bookmarks") {
+                // The object shape Audiobookshelf's source actually sends.
+                return authenticated(request) { .json(status: 200, object: ["bookmarks": [Any]()]) }
             }
             return .json(status: 404, object: ["error": "Not found"])
+        }
+    }
+
+    // MARK: - Playlists and collections
+
+    /// Seeds a playlist the way `GET /api/playlists` reports one.
+    public func seedPlaylist(id: String, name: String, itemIDs: [String]) {
+        lock.withLock {
+            _playlists.append(Self.playlistObject(id: id, name: name, itemIDs: itemIDs))
+        }
+    }
+
+    public func seedCollection(id: String, name: String, bookIDs: [String]) {
+        lock.withLock {
+            _collections.append(Self.collectionObject(id: id, name: name, bookIDs: bookIDs))
+        }
+    }
+
+    public var playlists: [[String: Any]] { lock.withLock { _playlists } }
+    public var collections: [[String: Any]] { lock.withLock { _collections } }
+
+    /// Embeds a whole library item, as the real payload does, so the client's
+    /// decoder is proven to ignore what it does not need.
+    private static func embeddedItem(_ id: String) -> [String: Any] {
+        ["id": id, "mediaType": "book", "media": ["metadata": ["title": "Embedded \(id)"], "duration": 3600]]
+    }
+
+    private static func playlistObject(id: String, name: String, itemIDs: [String]) -> [String: Any] {
+        [
+            "id": id, "libraryId": "lib-1", "userId": "usr-1", "name": name,
+            "description": NSNull(),
+            "items": itemIDs.map { ["libraryItemId": $0, "libraryItem": embeddedItem($0)] as [String: Any] },
+        ]
+    }
+
+    private static func collectionObject(id: String, name: String, bookIDs: [String]) -> [String: Any] {
+        [
+            "id": id, "libraryId": "lib-1", "name": name, "description": NSNull(),
+            "books": bookIDs.map { embeddedItem($0) },
+        ]
+    }
+
+    private func itemIDs(of list: [String: Any], key: String) -> [String] {
+        let entries = list[key] as? [[String: Any]] ?? []
+        return entries.compactMap { ($0["libraryItemId"] as? String) ?? ($0["id"] as? String) }
+    }
+
+    /// Follows `PlaylistController.js` and `CollectionController.js`,
+    /// including the two behaviours that surprise a client: an emptied
+    /// playlist deletes itself, and a collection needs a book to exist.
+    private func listRoute(_ request: RecordedRequest) -> MockHTTPResponse {
+        let parts = request.path.split(separator: "/").map(String.init)  // api, playlists|collections, id?, ...
+        let isPlaylist = parts.count > 1 && parts[1] == "playlists"
+        let listID = parts.count > 2 ? parts[2] : nil
+        let forbidden = behaviour.collectionEditsAreForbidden
+
+        return lock.withLock {
+            var lists = isPlaylist ? _playlists : _collections
+            let itemKey = isPlaylist ? "items" : "books"
+            defer { if isPlaylist { _playlists = lists } else { _collections = lists } }
+
+            func make(id: String, name: String, ids: [String]) -> [String: Any] {
+                isPlaylist
+                    ? Self.playlistObject(id: id, name: name, itemIDs: ids)
+                    : Self.collectionObject(id: id, name: name, bookIDs: ids)
+            }
+
+            guard let listID else {
+                switch request.method {
+                case "GET":
+                    return .json(status: 200, object: [isPlaylist ? "playlists" : "collections": lists])
+                case "POST":
+                    if !isPlaylist && forbidden { return .json(status: 403, object: ["error": "Forbidden"]) }
+                    guard let body = request.jsonBody,
+                          let name = body["name"] as? String, !name.isEmpty,
+                          body["libraryId"] is String
+                    else { return .json(status: 400, object: ["error": "Invalid request"]) }
+                    let ids: [String]
+                    if isPlaylist {
+                        ids = (body["items"] as? [[String: Any]] ?? []).compactMap { $0["libraryItemId"] as? String }
+                    } else {
+                        ids = body["books"] as? [String] ?? []
+                        if ids.isEmpty { return .json(status: 400, object: ["error": "Invalid collection data. No books"]) }
+                    }
+                    let id = "\(isPlaylist ? "pl" : "col")-\(_nextListID)"
+                    _nextListID += 1
+                    let object = make(id: id, name: name, ids: ids)
+                    lists.append(object)
+                    return .json(status: 200, object: object)
+                default:
+                    return .json(status: 404, object: ["error": "Not found"])
+                }
+            }
+
+            guard let index = lists.firstIndex(where: { $0["id"] as? String == listID }) else {
+                return .json(status: 404, object: ["error": "Not found"])
+            }
+            let current = lists[index]
+            let name = current["name"] as? String ?? ""
+            var ids = itemIDs(of: current, key: itemKey)
+
+            let tail = Array(parts.dropFirst(3))
+            switch (request.method, tail) {
+            case ("DELETE", []):
+                if !isPlaylist && forbidden { return .json(status: 403, object: ["error": "Forbidden"]) }
+                lists.remove(at: index)
+                return MockHTTPResponse(status: 200, headers: [:], body: Data())
+
+            case ("PATCH", []):
+                if !isPlaylist && forbidden { return .json(status: 403, object: ["error": "Forbidden"]) }
+                let renamed = request.jsonBody?["name"] as? String ?? name
+                let object = make(id: listID, name: renamed, ids: ids)
+                lists[index] = object
+                return .json(status: 200, object: object)
+
+            case ("POST", ["item"]), ("POST", ["book"]):
+                if !isPlaylist && forbidden { return .json(status: 403, object: ["error": "Forbidden"]) }
+                guard let added = (request.jsonBody?["libraryItemId"] as? String) ?? (request.jsonBody?["id"] as? String)
+                else { return .json(status: 400, object: ["error": "Invalid request body"]) }
+                if ids.contains(added) { return .json(status: 400, object: ["error": "Already in the list"]) }
+                ids.append(added)
+                let object = make(id: listID, name: name, ids: ids)
+                lists[index] = object
+                return .json(status: 200, object: object)
+
+            case ("DELETE", let rest) where rest.count == 2 && (rest[0] == "item" || rest[0] == "book"):
+                let removed = rest[1]
+                guard ids.contains(removed) else {
+                    // The playlist route 404s; the collection route returns the list unchanged.
+                    return isPlaylist
+                        ? .json(status: 404, object: ["error": "Media item not found in playlist"])
+                        : .json(status: 200, object: current)
+                }
+                ids.removeAll { $0 == removed }
+                let object = make(id: listID, name: name, ids: ids)
+                if isPlaylist && ids.isEmpty {
+                    lists.remove(at: index)  // an empty playlist is deleted, but still returned
+                } else {
+                    lists[index] = object
+                }
+                return .json(status: 200, object: object)
+
+            default:
+                return .json(status: 404, object: ["error": "Not found"])
+            }
         }
     }
 

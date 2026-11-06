@@ -7,6 +7,12 @@ import SwiftUI
 /// The reading surface, whichever viewer the file needs.
 struct ReaderView: View {
     let item: LibraryItemSummary
+    /// The audiobook of the same title, when there is one. Present, it is what
+    /// makes "read along" and "listen from here" possible.
+    var audio: LibraryItemSummary?
+    var start: ReaderController.Start = .resume
+    /// Open already following the audiobook, and start it playing.
+    var readsAlong = false
 
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
@@ -27,11 +33,18 @@ struct ReaderView: View {
         }
         .statusBarHidden(!isShowingChrome)
         .task {
-            await reader.open(item: item)
+            await reader.open(item: item, start: start)
+            if readsAlong, audio != nil {
+                reader.startFollowing()
+                await startAudioIfNeeded()
+            }
             // The bars introduce themselves, then leave. Reading is the point
             // of this screen; a tap anywhere brings them back.
             scheduleChromeHide()
         }
+        // Keeps the page in step with the audio for as long as that is on.
+        .task(id: reader.followsAudio) { await followLoop() }
+        .onChange(of: reader.pageCount) { reader.pdfPageCountKnown() }
         .onDisappear {
             chromeTimer?.cancel()
             Task { await reader.close() }
@@ -74,13 +87,14 @@ struct ReaderView: View {
         case .epub(let publication):
             EPUBReaderView(
                 publication: publication,
-                initialLocator: nil,
+                initialLocator: reader.initialLocator,
                 settings: reader.settings,
+                navigationRequest: reader.navigationRequest,
                 onLocatorChange: { reader.locationChanged(locator: $0) },
-                onSelection: { text, _ in selectedText = text }
+                onSelection: { text, _ in selectedText = text },
+                onTap: { toggleChrome() }
             )
             .ignoresSafeArea(edges: .bottom)
-            .onTapGesture { toggleChrome() }
 
         case .pdf(let url):
             PDFReaderView(
@@ -169,6 +183,8 @@ struct ReaderView: View {
 
                 Spacer()
 
+                if audio != nil { audioMenu }
+
                 Button { isShowingHighlights = true } label: {
                     Image(systemName: "bookmark")
                 }
@@ -193,6 +209,19 @@ struct ReaderView: View {
 
     private var footer: some View {
         VStack(spacing: Spacing.xs) {
+            if reader.followsAudio {
+                Label(L("Reading along with the audiobook"), systemImage: "headphones")
+                    .font(Typography.caption.weight(.semibold))
+                    .foregroundStyle(Palette.accent)
+            } else if reader.followPausedByReader {
+                Button {
+                    reader.startFollowing()
+                } label: {
+                    Label(L("Following paused. Tap to follow the audiobook again."), systemImage: "headphones")
+                        .font(Typography.caption.weight(.semibold))
+                        .foregroundStyle(Palette.accent)
+                }
+            }
             ProgressView(value: reader.progression)
                 .tint(Palette.accent)
 
@@ -217,6 +246,96 @@ struct ReaderView: View {
 }
 
 extension ReaderView {
+    // MARK: - The audiobook
+
+    /// The calibrated stretch of audio the text covers, when the listener has
+    /// set one up for the print follow-along; the whole audiobook otherwise.
+    private var audioWindow: AudioTextSync.Window {
+        guard let edition = environment.followAlong.edition, edition.isUsable, edition.isCalibrated
+        else { return AudioTextSync.whole }
+        return edition.audioWindow
+    }
+
+    private var audioMenu: some View {
+        Menu {
+            Toggle(isOn: Binding(
+                get: { reader.followsAudio },
+                set: { isOn in
+                    if isOn {
+                        reader.startFollowing()
+                        Task { await startAudioIfNeeded() }
+                    } else {
+                        reader.stopFollowing()
+                    }
+                }
+            )) {
+                Label(L("Read along with the audiobook"), systemImage: "text.book.closed")
+            }
+            Button {
+                Task { await jumpToAudio() }
+            } label: {
+                Label(L("Go to where the audiobook is"), systemImage: "arrow.down.to.line")
+            }
+            Button {
+                Task { await listenFromHere() }
+            } label: {
+                Label(L("Listen from here"), systemImage: "headphones")
+            }
+        } label: {
+            Image(systemName: "headphones")
+        }
+        .accessibilityLabel(L("Audiobook"))
+    }
+
+    /// Plays the audiobook if it is not already playing.
+    @MainActor
+    private func startAudioIfNeeded() async {
+        guard let audio else { return }
+        if environment.player.itemID != audio.id {
+            await environment.play(item: audio)
+        } else if !environment.player.isPlaying {
+            environment.player.play()
+        }
+    }
+
+    /// Moves the audiobook to where the reader has got to, and plays.
+    @MainActor
+    private func listenFromHere() async {
+        guard let audio else { return }
+        let seconds = AudioTextSync.audioPosition(
+            textProgression: reader.progression, duration: audio.duration, window: audioWindow
+        )
+        await environment.resume(itemID: audio.id, at: seconds)
+        environment.player.play()
+    }
+
+    /// Moves the page to where the audiobook has got to.
+    @MainActor
+    private func jumpToAudio() async {
+        guard let audio else { return }
+        let loaded = environment.player.itemID == audio.id
+        let position = loaded ? environment.player.position : audio.progressCurrentTime
+        let duration = loaded ? environment.player.duration : audio.duration
+        await reader.go(toProgression: AudioTextSync.textProgression(
+            audioPosition: position, duration: duration, window: audioWindow
+        ))
+    }
+
+    /// Two-second ticks while following and the audiobook is the thing
+    /// playing. Paused audio does not move the page, which is what lets
+    /// someone stop to read ahead.
+    @MainActor
+    private func followLoop() async {
+        guard reader.followsAudio, let audio else { return }
+        while !Task.isCancelled, reader.followsAudio {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            let player = environment.player
+            guard player.itemID == audio.id, player.isPlaying, player.duration > 0 else { continue }
+            await reader.followTick(audioProgress: player.position / player.duration, window: audioWindow)
+        }
+    }
+
     static func fraction(of progress: ConversionProgress) -> Double {
         switch progress {
         case .parsing: 0.1

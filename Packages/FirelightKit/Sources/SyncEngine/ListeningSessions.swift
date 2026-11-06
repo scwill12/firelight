@@ -1,4 +1,5 @@
 import Foundation
+import Persistence
 
 /// One stretch of listening: when it started, when it stopped, and how much
 /// of the book went by in between.
@@ -47,20 +48,46 @@ public struct ListeningSessionBuilder: Sendable {
     }
 
     public func sessions(from entries: [ProgressJournalEntry]) -> [ListeningSession] {
-        let ordered = entries
-            .filter { $0.position.currentTime != nil }
-            .sorted { $0.position.updatedAt < $1.position.updatedAt }
+        let usable = entries.filter { $0.position.currentTime != nil }
+        let local = usable.filter { $0.origin == .local }
+        let localMarks = local
+            .compactMap { entry in
+                entry.position.currentTime.map { ProgressEcho.Mark(at: entry.position.updatedAt, position: $0) }
+            }
+            .sorted { $0.at < $1.at }
+
+        // Our own listening is the authority on this device. Positions that
+        // arrived from the server are kept only if they are *not* our own
+        // writes coming back — see `ProgressEcho` — and are then another
+        // device's listening, grouped by the clock alone.
+        let foreign = usable.filter { entry in
+            guard entry.origin == .remote, let time = entry.position.currentTime else { return false }
+            let mark = ProgressEcho.Mark(at: entry.position.updatedAt, position: time)
+            return !ProgressEcho.isEcho(mark, amongSorted: localMarks)
+        }
+
+        // Several rows with one id would make the list unstable, so a
+        // recorded session that somehow splits keeps a single row.
+        var seen = Set<String>()
+        return (grouped(local) + grouped(foreign, byClockOnly: true))
+            .compactMap(session(from:))
+            .filter { $0.secondsListened > 0 }
+            .filter { seen.insert($0.id).inserted }
+            .sorted { $0.startedAt > $1.startedAt }
+    }
+
+    private func grouped(_ entries: [ProgressJournalEntry], byClockOnly: Bool = false) -> [[ProgressJournalEntry]] {
+        let ordered = entries.sorted { $0.position.updatedAt < $1.position.updatedAt }
         guard !ordered.isEmpty else { return [] }
 
         var groups: [[ProgressJournalEntry]] = []
         var current: [ProgressJournalEntry] = []
-
         for entry in ordered {
             guard let previous = current.last else {
                 current = [entry]
                 continue
             }
-            if belongsWithPrevious(entry, previous: previous) {
+            if belongsWithPrevious(entry, previous: previous, byClockOnly: byClockOnly) {
                 current.append(entry)
             } else {
                 groups.append(current)
@@ -68,17 +95,18 @@ public struct ListeningSessionBuilder: Sendable {
             }
         }
         groups.append(current)
-
-        // A stretch where the position never moved is the book being opened,
-        // not listened to. Saying "0s" on its own row is noise.
-        return groups.compactMap(session(from:)).filter { $0.secondsListened > 0 }
-            .sorted { $0.startedAt > $1.startedAt }
+        return groups
     }
 
     private func belongsWithPrevious(
         _ entry: ProgressJournalEntry,
-        previous: ProgressJournalEntry
+        previous: ProgressJournalEntry,
+        byClockOnly: Bool = false
     ) -> Bool {
+        if byClockOnly {
+            let gap = entry.position.updatedAt.timeIntervalSince(previous.position.updatedAt)
+            return gap >= 0 && gap <= maximumGap
+        }
         // Two different recorded sessions are never one stretch, however close
         // together they sit.
         if let a = entry.sessionID, let b = previous.sessionID { return a == b }

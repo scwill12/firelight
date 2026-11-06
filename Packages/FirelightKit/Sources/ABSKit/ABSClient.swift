@@ -88,6 +88,10 @@ public struct ABSClient: Sendable {
         try await http.send(ABSEndpoint.libraries(), decoding: ABSLibrariesResponse.self).libraries
     }
 
+    public func authors(libraryID: String) async throws -> [ABSLibraryAuthor] {
+        try await http.send(ABSEndpoint.libraryAuthors(libraryID: libraryID), decoding: ABSLibraryAuthorList.self).authors
+    }
+
     public func libraryItems(
         libraryID: String,
         limit: Int = 100,
@@ -297,7 +301,11 @@ public struct ABSClient: Sendable {
     // MARK: - Bookmarks
 
     public func bookmarks(itemID: String) async throws -> [ABSBookmark] {
-        try await http.send(ABSEndpoint.bookmarks(itemID: itemID), decoding: [ABSBookmark].self)
+        try await http.send(ABSEndpoint.bookmarks(itemID: itemID), decoding: ABSBookmarkList.self).bookmarks
+    }
+
+    public func allBookmarks() async throws -> [ABSBookmark] {
+        try await http.send(ABSEndpoint.allBookmarks(), decoding: ABSBookmarkList.self).bookmarks
     }
 
     @discardableResult

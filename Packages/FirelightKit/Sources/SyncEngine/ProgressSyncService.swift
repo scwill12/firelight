@@ -106,6 +106,14 @@ public final class ProgressSyncService {
     /// the user.
     public func receiveRemote(_ position: ProgressPosition) async {
         guard let store, let serverID = serverIDProvider() else { return }
+        // The server tells every socket about every update, ours included. A
+        // position that is only our own write coming back is neither news nor
+        // a conflict, and journaling it fragments the history.
+        if let local = try? await store.latestLocalPosition(
+            forItemID: position.itemID, episodeID: position.episodeID
+        ), ProgressEcho.isEcho(remote: position, ofLocal: local) {
+            return
+        }
         let entry = ProgressJournalEntry(
             serverID: serverID,
             position: position,
@@ -230,6 +238,24 @@ public final class ProgressSyncService {
         WidgetRefresher.reload()
     }
 
+    /// Where the listener stands against their goals, from the journal.
+    ///
+    /// One year of days covers both goals: the daily streak looks back a few
+    /// weeks at most, and the book count is the calendar year's.
+    public func goalProgress(goal: ListeningGoal, now: Date = .now) async -> GoalProgress? {
+        let year = Calendar.current.component(.year, from: now)
+        guard let yearStats = await stats(for: .calendarYear(year)) else { return nil }
+        // The streak can reach back past 1 January, so the days come from the
+        // last year rather than only this calendar year.
+        let recent = await stats(for: .year)
+        return GoalCalculator.progress(
+            goal: goal,
+            days: recent?.days ?? yearStats.days,
+            finishedThisYear: yearStats.itemsFinished,
+            now: now
+        )
+    }
+
     /// Statistics for a period, built from the journal.
     public func stats(for period: ListeningStatsCalculator.Period) async -> ListeningStats? {
         guard let store, let serverID = serverIDProvider() else { return nil }
@@ -250,6 +276,23 @@ public final class ProgressSyncService {
             },
             in: range
         )
+    }
+
+    /// Every listening session across the library since a date, newest first.
+    ///
+    /// Grouped per item before the builder sees them. The builder decides
+    /// where one stretch ends by the gap between entries, so two books
+    /// listened to in the same evening would otherwise read as one sitting.
+    public func sessions(since: Date) async -> [ListeningSession] {
+        guard let store, let serverID = serverIDProvider() else { return [] }
+        guard let entries = try? await store.entriesForStats(serverID: serverID, since: since) else {
+            return []
+        }
+        let builder = ListeningSessionBuilder()
+        return Dictionary(grouping: entries, by: { $0.position.itemID })
+            .values
+            .flatMap { builder.sessions(from: $0.sorted { $0.recordedAt < $1.recordedAt }) }
+            .sorted { $0.startedAt > $1.startedAt }
     }
 
     // MARK: - History

@@ -28,6 +28,11 @@ public final class AudioEngine {
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var rateObservation: NSKeyValueObservation?
+    @ObservationIgnored private let equalizer = AudioEqualizer()
+    @ObservationIgnored private var equalizerSettings: EqualizerSettings = .default
+    @ObservationIgnored private var soundEnhancements: SoundEnhancements = .default
+    @ObservationIgnored private var silenceSkipper = SilenceSkipper()
+    @ObservationIgnored private var silenceWatch: Task<Void, Never>?
 
     /// Called on every tick, with book time. The controller uses it to sync
     /// progress, fire haptics at chapter marks and run the sleep timer.
@@ -111,6 +116,7 @@ public final class AudioEngine {
         for index in location.trackIndex..<resolvedTracks.count {
             player.insert(AVPlayerItem(url: resolvedTracks[index].url), after: nil)
         }
+        attachEqualizer()
 
         position = Self.playableSeconds(bookTime) ?? 0
         if location.timeInTrack > 0, let time = Self.playableTime(location.timeInTrack) {
@@ -187,15 +193,96 @@ public final class AudioEngine {
     }
 
     public func setRate(_ rate: PlaybackRate) {
+        pendingRate = rate
         // Setting `rate` on a paused player starts it, which is not what a
         // speed change means.
         if state == .playing {
-            player.rate = Float(rate.value)
+            player.rate = effectiveRate
         }
-        pendingRate = rate
     }
 
     @ObservationIgnored private var pendingRate: PlaybackRate = .normal
+
+    /// The listener's speed, or a faster one while a silence is being skipped.
+    private var effectiveRate: Float {
+        Float(SilenceSkipper.rate(base: pendingRate.value, skipping: silenceSkipper.isSkipping))
+    }
+
+    // MARK: - Equalizer
+
+    /// Takes effect on whatever is already playing. No reload, no gap.
+    public func setEqualizer(_ settings: EqualizerSettings) {
+        equalizerSettings = settings
+        equalizer.apply(settings)
+        attachEqualizer()
+    }
+
+    /// Volume levelling and silence skipping, which share the equalizer's tap.
+    public func setSoundEnhancements(_ enhancements: SoundEnhancements) {
+        soundEnhancements = enhancements
+        equalizer.apply(enhancements)
+        attachEqualizer()
+        updateSilenceWatch()
+    }
+
+    /// Polls the tap's level meter while a book plays and speeds the player up
+    /// through pauses. Ten times a second is plenty for something measured in
+    /// tenths of a second, and the task only exists while the option is on.
+    private func updateSilenceWatch() {
+        silenceWatch?.cancel()
+        silenceWatch = nil
+        endSilenceSkipping()
+        guard soundEnhancements.skipsSilence else { return }
+
+        let interval: TimeInterval = 0.1
+        silenceWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !Task.isCancelled else { return }
+                self.watchSilence(interval: interval)
+            }
+        }
+    }
+
+    private func watchSilence(interval: TimeInterval) {
+        let reading = equalizer.meter.takeReading()
+        let decision: SilenceSkipper.Decision
+        if state == .playing {
+            decision = silenceSkipper.update(
+                peak: reading.peak, sawAudio: reading.blocks > 0, interval: interval
+            )
+        } else {
+            decision = silenceSkipper.reset()
+        }
+        guard decision != .unchanged, state == .playing else { return }
+        player.rate = effectiveRate
+    }
+
+    private func endSilenceSkipping() {
+        guard silenceSkipper.reset() == .restore, state == .playing else { return }
+        player.rate = effectiveRate
+    }
+
+    /// Gives the item that is playing, and the next couple behind it, a tap.
+    ///
+    /// Nothing is attached while the equalizer is off, so the feature costs
+    /// an install that never turns it on exactly nothing. Switching it off
+    /// again leaves the taps in place and flattens them instead of detaching:
+    /// taking a mix off a playing item rebuilds the audio graph, which is
+    /// audible, and a transparent tap is not.
+    /// The URL comes off the item's own asset rather than from
+    /// `resolvedTracks[currentTrackIndex + offset]`. The queue advances itself,
+    /// so an index into the track list can be one ahead of what the queue
+    /// actually holds for as long as it takes the end-of-item notification to
+    /// arrive — and a tap carrying the wrong file's track id matches nothing
+    /// and silently does nothing.
+    private func attachEqualizer() {
+        guard AudioEqualizer.needsTap(settings: equalizerSettings, sound: soundEnhancements) else { return }
+        for item in player.items().prefix(AudioEqualizer.lookahead) {
+            guard let asset = item.asset as? AVURLAsset else { continue }
+            equalizer.attach(to: item, url: asset.url)
+        }
+    }
 
     /// 0...1, used by the sleep timer's fade.
     public func setVolume(_ volume: Double) {
@@ -288,8 +375,8 @@ public final class AudioEngine {
                 if status == .playing {
                     // Re-apply the speed: AVPlayer resets rate to 1 whenever it
                     // resumes from a stall or a new item.
-                    if abs(rate - Float(self.pendingRate.value)) > 0.001 {
-                        self.player.rate = Float(self.pendingRate.value)
+                    if abs(rate - self.effectiveRate) > 0.001 {
+                        self.player.rate = self.effectiveRate
                     }
                 }
             }
@@ -308,6 +395,9 @@ public final class AudioEngine {
         if currentTrackIndex + 1 < resolvedTracks.count {
             currentTrackIndex += 1
             if state == .playing { player.rate = Float(pendingRate.value) }
+            // The queue has moved on, so the file after the lookahead window
+            // is now inside it.
+            attachEqualizer()
         } else {
             state = .ended
             position = duration

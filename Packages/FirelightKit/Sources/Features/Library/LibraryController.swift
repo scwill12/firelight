@@ -31,6 +31,13 @@ public final class LibraryController {
     public private(set) var refreshError: String?
     public private(set) var lastRefreshedAt: Date?
 
+    /// Who the authors are, so their names can have faces. Empty until the
+    /// first refresh, and for a server (the sample library, files on this
+    /// device) that has no author records.
+    public private(set) var authorDirectory = AuthorDirectory.empty
+
+    @ObservationIgnored private let authorStore = AuthorDirectoryStore.standard()
+    @ObservationIgnored private var authorDirectoryServerID: UUID?
     @ObservationIgnored private let store: LibraryStore?
     @ObservationIgnored private let session: SessionController
     @ObservationIgnored private let shelfBuilder = SmartShelfBuilder()
@@ -53,6 +60,10 @@ public final class LibraryController {
             currentItem = nil
             return
         }
+        if authorDirectoryServerID != serverID {
+            authorDirectoryServerID = serverID
+            authorDirectory = authorStore.load(serverID: serverID)
+        }
         do {
             libraries = try await store.libraries(serverID: serverID)
             if selectedLibraryID == nil {
@@ -61,7 +72,7 @@ public final class LibraryController {
             itemCount = try await store.itemCount(serverID: serverID)
             let items = try await store.items(serverID: serverID, libraryID: selectedLibraryID)
             currentItem = shelfBuilder.currentItem(from: items)
-            shelves = shelfBuilder.shelves(from: items)
+            shelves = shelfBuilder.shelves(from: items).map(combinedEditions)
             lastRefreshedAt = libraries.first { $0.id == selectedLibraryID }?.lastRefreshedAt
         } catch {
             // A cache read failing is not worth a banner; the refresh will say so.
@@ -80,9 +91,52 @@ public final class LibraryController {
         )) ?? []
     }
 
+    /// Every item on the server, in every library — what a format filter
+    /// searches for counterparts in.
+    public func allItems() async -> [LibraryItemSummary] {
+        guard let store, let serverID else { return [] }
+        return (try? await store.items(serverID: serverID)) ?? []
+    }
+
     public func item(id: String) async -> LibraryItemSummary? {
         guard let store, let serverID else { return nil }
         return try? await store.item(serverID: serverID, itemID: id)
+    }
+
+    /// The same book in every format the library holds it in.
+    public func edition(of item: LibraryItemSummary) async -> EditionSet {
+        guard let store, let serverID else { return EditionSet(item: item, companions: []) }
+        let companions = (try? await store.companions(serverID: serverID, of: item)) ?? []
+        return EditionSet(item: item, companions: companions)
+    }
+
+    /// Whether lists show an audiobook and its ebook as one entry. On by
+    /// default; the one place that reads it is `displayed(_:)`.
+    public static let combineEditionsKey = "firelight.combineEditions"
+
+    public var combinesEditions: Bool {
+        UserDefaults.standard.object(forKey: Self.combineEditionsKey) as? Bool ?? true
+    }
+
+    /// Shows an audiobook and its ebook once on a shelf. Not the shelves that
+    /// are about *you* — what you were last in, or put down — because an ebook
+    /// you are halfway through has to stay findable as itself.
+    private func combinedEditions(_ shelf: SmartShelf) -> SmartShelf {
+        switch shelf.kind {
+        case .recentlyPlayed, .abandoned:
+            return shelf
+        default:
+            return SmartShelf(kind: shelf.kind, items: displayed(shelf.items))
+        }
+    }
+
+    /// Applies the combine setting to a list that is about to be shown.
+    ///
+    /// Only display surfaces call this. The smart download rules, Spotlight
+    /// and the counts work on what is really in the library, and an ebook
+    /// hidden from one of them would be an ebook that silently never indexes.
+    public func displayed(_ items: [LibraryItemSummary]) -> [LibraryItemSummary] {
+        combinesEditions ? EditionMatching.collapse(items) : items
     }
 
     public func facetValues(_ facet: LibraryFacet) async -> [String] {
@@ -110,6 +164,13 @@ public final class LibraryController {
 
         try? await store.upsertItems(serverID: serverID, items: remoteItems)
         return (try? await store.search(serverID: serverID, query: query)) ?? cached
+    }
+
+    /// Everything published recently, uncapped — the home shelf shows the
+    /// first few and the What's New screen shows the rest, both from this one
+    /// rule so the shelf and the screen can never disagree.
+    public func newReleases() async -> [LibraryItemSummary] {
+        shelfBuilder.newReleases(from: await items())
     }
 
     public func pickForMe() async -> LibraryItemSummary? {
@@ -164,6 +225,7 @@ public final class LibraryController {
             let progress = try await client.myProgress()
             try await store.applyProgress(serverID: serverID, progress: progress)
             await load()
+            await refreshAuthors(client: client, libraries: libraries, serverID: serverID)
             await indexForSpotlight()
         } catch is CancellationError {
             return
@@ -172,6 +234,28 @@ public final class LibraryController {
         } catch {
             refreshError = "Couldn't refresh the library."
         }
+    }
+
+    /// Fetches every library's authors. Best effort: a server without author
+    /// records, a library of podcasts, or a failed request leaves the last
+    /// directory in place, and the list simply shows initials.
+    private func refreshAuthors(client: ABSClient, libraries: [ABSLibrary], serverID: UUID) async {
+        var authors: [(id: String, name: String, hasImage: Bool, numBooks: Int?)] = []
+        var fetchedAny = false
+        for library in libraries where !library.isPodcast {
+            guard let found = try? await client.authors(libraryID: library.id) else { continue }
+            fetchedAny = true
+            authors += found.map { ($0.id, $0.name, $0.hasImage, $0.numBooks) }
+        }
+        guard fetchedAny, !Task.isCancelled else { return }
+        let directory = AuthorDirectory(authors: authors)
+        authorDirectory = directory
+        authorStore.save(directory, serverID: serverID)
+    }
+
+    /// The id to fetch a picture of `name` with, or nil if they have none.
+    public func authorImageID(forName name: String) -> String? {
+        authorDirectory.imageAuthorID(forName: name)
     }
 
     private func indexForSpotlight() async {

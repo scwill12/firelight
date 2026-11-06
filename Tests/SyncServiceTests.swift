@@ -193,14 +193,15 @@ struct JournalStoreTests {
                 at: now.addingTimeInterval(Double(index))
             ))
         }
-        try await store.prune(keepingPerItem: 10)
+        // Long after the full-history window, so only the pending rule protects them.
+        try await store.prune(now: now.addingTimeInterval(500 * 86_400))
 
         // All 60 are pending, so none may be dropped.
         #expect(try await store.entries(forItemID: "li-1", episodeID: nil, limit: 100).count == 60)
     }
 
-    @Test("Pruning trims synced history once it is long enough")
-    func pruneTrimsSynced() async throws {
+    @Test("Pruning keeps recent synced history whole and thins old history")
+    func pruneKeepsRecentAndThinsOld() async throws {
         let store = try makeStore()
         var ids: [UUID] = []
         for index in 0..<60 {
@@ -213,9 +214,17 @@ struct JournalStoreTests {
             try await store.append(record)
         }
         try await store.markSynced(ids: ids)
-        try await store.prune(keepingPerItem: 10)
 
-        #expect(try await store.entries(forItemID: "li-1", episodeID: nil, limit: 100).count == 10)
+        // A recent listen is the listener's history, and is left alone. (The
+        // old rule trimmed it to the newest ten, which is how a history screen
+        // came to reach back only as far as the last sitting.)
+        try await store.prune(now: now.addingTimeInterval(3600))
+        #expect(try await store.entries(forItemID: "li-1", episodeID: nil, limit: 100).count == 60)
+
+        // A year later the same minute of listening is one ten-minute bucket.
+        try await store.prune(now: now.addingTimeInterval(400 * 86_400))
+        let thinned = try await store.entries(forItemID: "li-1", episodeID: nil, limit: 100).count
+        #expect(thinned >= 1 && thinned <= 2)
     }
 }
 

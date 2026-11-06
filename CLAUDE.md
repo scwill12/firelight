@@ -77,15 +77,33 @@ settings or dependencies means editing `project.yml`.
   one field instead.
 - `@Entry` environment defaults are nonisolated, so a `@MainActor` type cannot
   be their default value. Make the entry optional.
-- **A SwiftData migration stage must change every store the plan covers.**
-  The container has two configurations (local cache, synced highlights) under
-  one `SchemaMigrationPlan`. A new schema version that touches only one of
-  them leaves the other's checksum identical between stages, and SwiftData
-  throws `Duplicate version checksums across stages` at container open — the
-  app cannot start. Adding a model to either side therefore means a no-op
-  bump on the other, or a second `ModelContainer` with its own schema.
-  `ReadingEditionStore` sidesteps it entirely by living in defaults; see its
-  comment before reaching for `@Model` again for something small.
+- **There is no `SchemaMigrationPlan` any more, and putting one back is a
+  trap.** A `VersionedSchema` returns *live* Swift types, so `SchemaV2.models`
+  naming `CachedItem.self` described today's `CachedItem`, not the one v2
+  shipped. The old v1–v7 ladder therefore never recorded a historical shape:
+  versions differed only by *which types were in the list*. v6 and v7 listed
+  the same types, hashed to the same checksum, and the plan was rejected with
+  `Duplicate version checksums detected` — an uncaught `NSException` raised
+  while the container opens, so the app died at launch with nothing to catch
+  it. It hid for two releases because the plan is only validated when a
+  migration has work to do; adding one field to `CachedItem` was what finally
+  triggered it. Every stage was `.lightweight`, which is exactly what
+  SwiftData does by itself with no plan, so dropping it cost nothing. Adding
+  an optional or defaulted property, or a whole new model, now needs only
+  `CurrentSchema`'s lists kept right. A change that is *not* lightweight needs
+  a real plan — meaning versioned `@Model` definitions frozen inside each
+  schema enum, not versioned lists of the current ones. The reasoning is in
+  full at the top of `Persistence/Models.swift`; `MigrationTests` opens both
+  stores on disk so this fails in the suite rather than on a device.
+- **The cache and the synced highlights are two containers, not two
+  configurations of one.** Sharing a container meant sharing a schema, so
+  every field added to the library cache was also a schema change for the
+  user's iCloud-synced highlights — and a CloudKit schema is append-only once
+  it has shipped, so that coupling would eventually have meant padding
+  `HighlightRecord` with fields nobody wanted. `PersistenceController` opens
+  them separately and `ReaderController` takes `syncedContainer`.
+  `ReadingEditionStore` still sidesteps SwiftData entirely by living in
+  defaults; see its comment before reaching for `@Model` for something small.
 - The `Package` initialiser requires `dependencies:` to come *after*
   `products:`.
 - Simulator taps are in **device points** (402×874 on an iPhone 16 Pro), not
@@ -95,6 +113,16 @@ settings or dependencies means editing `project.yml`.
   one with `json.dump` rewrites all 4,400 lines unless you pass
   `separators=(",", " : ")`, and sorting the keys rewrites them twice over. To
   add a key, insert it in place and keep the existing order.
+- **A screen pushed by `NavigationLink { SomeView() }` cannot resolve the
+  stack's `navigationDestination`.** Every `NavigationLink(value:)` on that
+  screen then does nothing: the row highlights under your finger, stays
+  highlighted, and the console says nothing at all. Push by *value* instead —
+  declare a route type, add a `navigationDestination(for:)` for it beside the
+  others at the stack's root, and pass the value. `WhatsNewRoute` exists for
+  exactly this. Related and noisier: declaring `navigationDestination(for:)`
+  for the *same type* twice in one stack logs `A navigationDestination for
+  "Swift.String" was declared earlier on the stack` as a **fault**, not an
+  error, and leaves the links dead the same way.
 - `Section(isExpanded:)` has no variant that also takes a `footer`. Use a
   plain section, or move the explanation into the content.
 - Two catalog keys that differ only by case ("Sign In" / "Sign in") collide in
@@ -124,13 +152,47 @@ settings or dependencies means editing `project.yml`.
   `observe(_:options:changeHandler:)` takes no queue, so read the values in
   the handler and hop with `Task { @MainActor in }`. Never let the `AVPlayer`
   itself cross — it is not `Sendable`.
+- **A global `let` holding a closure is main-actor isolated under Swift 6**,
+  so it cannot be used as a C function pointer from a non-isolated context —
+  the error reads `main actor-isolated let '…' can not be referenced from a
+  nonisolated context`. The same trap as the closure note above, wearing a
+  different hat: write the callback as a top-level `func`, which has no
+  isolation to inherit. Every callback in `AudioEqualizer.swift` is one for
+  this reason.
+- **Pointers are not `Sendable`.** `OpaquePointer` (which is what an
+  `AudioUnit` is) and `UnsafeMutableRawPointer` cannot be stored in a
+  `Sendable` struct or captured by a `withLock` closure. Carry the bit
+  pattern — `UInt(bitPattern:)` out, `OpaquePointer(bitPattern:)` back — and
+  convert only inside the lock. `AudioEqualizer.UnitHandle` is that wrapper.
+- `MTAudioProcessingTapRef` **was renamed** to `MTAudioProcessingTap` and the
+  old spelling is a hard error, and `MTAudioProcessingTapCreate` hands back a
+  managed `MTAudioProcessingTap?` rather than an `Unmanaged`, despite the
+  `CM_RETURNS_RETAINED_PARAMETER` on the header.
 - `AVPlayer.seek` with a non-numeric `CMTime` raises an Objective-C exception
   Swift cannot catch. Every seconds-to-`CMTime` conversion goes through
   `AudioEngine.playableTime`, and `max(.nan, 0)` is `.nan`, so clamping
   against a possibly-indefinite duration uses `AudioEngine.clamp`.
-- `DEVELOPMENT_TEAM` is set in the generated `.xcodeproj`, not in
-  `project.yml` — so **regenerating wipes it** and device builds stop signing.
-  Re-set it in Xcode afterwards, or add it to `project.yml`.
+- **`scripts/build.sh build` produces a binary that cannot run with real data.**
+  It passes `CODE_SIGNING_ALLOWED=NO`, which strips the entitlements, and
+  installing that product on a simulator fails at the first database open with
+  `container_create_or_lookup_app_group_path_by_app_group_identifier: client
+  is not entitled` and an alert reading "Firelight couldn't open its
+  database". It overwrites the same DerivedData product the test run signs, so
+  the binary on disk is whichever ran last. To put the app on a simulator for
+  a look, build with `xcodebuild build -project Firelight.xcodeproj -scheme
+  Firelight -destination 'generic/platform=iOS Simulator'` and **no**
+  `CODE_SIGNING_ALLOWED` override. A simulator build is signed ad hoc and
+  carries its entitlements as simulated ones in the binary, so
+  `codesign -d --entitlements -` prints nothing for a perfectly good one;
+  `strings -a Firelight | grep group.com.colewilliams` is the check.
+- `simctl` taps shorter than about 0.3 s are dropped on iOS 26 — pass
+  `duration: 0.3`. A fast horizontal `touch_path` over a slider starts the
+  system back-swipe instead of dragging the thumb; a slow one (60 ms between
+  points) drags it.
+- `DEVELOPMENT_TEAM` comes from `${FIRELIGHT_TEAM_ID}` in `project.yml`.
+  `scripts/build.sh generate` fills it from the environment or a git-ignored
+  `.firelight-team` file holding just the ID, so regenerating keeps signing.
+  Running `xcodegen` directly skips that and leaves the team blank.
 - A `.aspectRatio(contentMode: .fill)` image reports the size *it* wants, not
   the one it was proposed, so `.frame(width:height:)` around it only positions
   an oversized view — it spills over its neighbours and past the screen margin.
@@ -255,8 +317,8 @@ only after checking it against the source.
 ## Where things live
 
 - Library cache: `Persistence/CachedLibraryModels.swift` + `LibraryStore.swift`.
-  Schema versions and the migration plan are in `Persistence/Models.swift` —
-  **add a new `VersionedSchema` and a stage, never mutate a released one.**
+  `Persistence/Models.swift` holds `CurrentSchema` and the rules about changing
+  it — **read the comment at the top of that file before adding a field.**
 - Home shelves: `Persistence/SmartShelves.swift`, pure and fully tested.
 - Screens: `Features/Library/`, one file per screen.
 - Covers: `DesignSystem/CoverImage.swift`. Credentials come from
@@ -270,6 +332,46 @@ position; `AudioEngine` is the only thing that touches AVFoundation. Everything
 above them works in **book time** — `TrackTimeline` converts to and from
 per-file time, and if that conversion is wrong every chapter mark after the
 first file is wrong with it.
+
+**`audioTimePitchAlgorithm` is deliberately not set, and that is not an
+oversight.** For anything linked on or after iOS 15 the playback default is
+already `AVAudioTimePitchAlgorithmTimeDomain` — the one the SDK header
+describes as "suitable for voice" — so an audiobook at 1.75× is already using
+the right algorithm. Setting it by hand would be a no-op that reads like a
+fix. `.spectral` is the music one: higher quality, much more expensive, and
+not what speech wants. Verified in
+`AVFoundation.framework/Headers/AVAudioProcessingSettings.h`.
+
+## Sound
+
+`AVPlayer` has no equalizer, and the only seam into its audio is an
+`MTAudioProcessingTap` attached through an `AVAudioMix`. `AudioEqualizer`
+runs Apple's `kAudioUnitSubType_NBandEQ` inside that tap. Five fixed bands,
+`EqualizerSettings` is pure and fully tested, and the audio unit itself is
+not — the only honest check of a tap is listening to a book on a device.
+
+Four things that shape the file:
+
+- **The process callback is a real-time thread.** It pulls source audio and
+  renders it; it never reads the settings. Gains are pushed in from outside
+  with `AudioUnitSetParameter`, which is what that function is for. The lock
+  guarding the live audio units is never taken on the audio thread.
+- **A book is many files, so there are many taps** — one per `AVPlayerItem`,
+  each with its own audio unit, each registering itself so one slider drag
+  reaches all of them.
+- **Nothing is attached while the equalizer is off**, so an install that never
+  turns it on pays nothing. Switching it off again *keeps* the taps and
+  flattens them instead of detaching: taking a mix off a playing item rebuilds
+  the audio graph, which is audible, and a transparent tap is not.
+- **An `AVAudioMix` matches its parameters to a track by id**, and the only
+  other way to learn the id hands back an `AVAssetTrack` — a type Swift 6 will
+  not let cross an isolation boundary. The id is read from a throwaway
+  `AVURLAsset` built from the same URL, because a `CMPersistentTrackID` is an
+  `Int32` and *will* cross. That read is why the lookahead is bounded: on a
+  streamed book it is an HTTP round trip per file.
+
+If the audio unit cannot be built, the tap passes the audio through untouched.
+A failure there costs the equalizer, never the book.
 
 ## Progress sync
 
@@ -547,6 +649,193 @@ Two traps that are about the network rather than the API:
   server has any. They are a shared secret that redemption would not spend,
   so a code carrying them would stay dangerous forever. A server behind
   Cloudflare Access needs the person granted there, not handed a token.
+
+## One book, two formats
+
+An audiobook and its ebook are usually **two items** on the server, often in two
+libraries. `EditionMatching` joins them by normalised title **and** the first
+author's surname — never title alone, because a wrong join puts the wrong book
+behind a Read button while a missed one only shows what the server shows.
+`EditionSet` is what the detail page reads: the audiobook heads the page, and
+Play, Read and Send to Kindle each use the item that owns that format.
+`CachedItem.editionKey` is the stored key; rows cached before it existed are
+back-filled on first lookup. `LibraryController.displayed(_:)` is the *only*
+place the "Combine audiobooks and ebooks" setting is read, and only display
+surfaces call it — the smart-download rules, Spotlight and counts see every
+item, and the "recently played" and "abandoned" shelves are never collapsed
+because an ebook you are halfway through must stay findable as itself.
+
+`FormatFilter` is the Library's "Show" picker (all, audiobooks, ebooks, audiobooks
+with an ebook, ebooks with an audiobook). The counterpart is searched for in
+`LibraryController.allItems()`, every library on the server, because the two
+formats usually live in different ones. An active filter skips `displayed(_:)`:
+collapsing drops the ebook that has an audiobook, which is the very thing
+"ebooks with an audiobook" asks for.
+
+## Lists
+
+Verified against `PlaylistController.js` and `CollectionController.js`. A
+**playlist** is per-user and any account may make one (it is where "Want to
+read" lives). A **collection** is shared; changing one needs `update`, deleting
+needs `delete`, and the server answers 403 otherwise — `ListsController` turns
+that into a sentence. Two traps: removing the last item from a playlist
+**deletes the playlist** (the response still carries it, empty), and a
+collection cannot be created without a book. Only ids are decoded, because both
+payloads embed whole library items; titles come from the local cache.
+`GET /api/me/bookmarks[/:id]` returns `{ "bookmarks": [...] }`, **not** a bare
+array — the client used to decode an array, which failed and read as "no
+bookmarks". `ABSBookmarkList` accepts both.
+
+## Goals
+
+`ListeningGoal` is two optional goals (minutes a day, books a year).
+`GoalCalculator` is pure: today does not break a streak by being unfinished,
+and the yearly pace counts today as underway. The widget cannot open the
+database, so `GoalsController` writes a `GoalSnapshot` to the App Group and the
+widget calls `projected(to:)` — without it a ring drawn the next morning shows
+yesterday's finished day.
+
+## The library on this device
+
+`LocalKit` is the demo library's idea pointed at the listener's own files:
+`DeviceLibraryURLProtocol` claims `device.firelight.invalid` and answers the ABS
+API from `LocalLibrary` (a JSON catalogue plus `items/<id>/` folders in
+Application Support, **not** excluded from backup — these may be the only
+copies). Unlike the demo it is writable: progress, bookmarks and imports are
+written back. It is added through the real `addServer`, so every screen runs
+unchanged. Things that are easy to get wrong:
+
+- The library registers under its **host** (`DeviceLibraryRegistry`), because a
+  `URLProtocol` is constructed by the system and cannot be handed one. Tests use
+  a subdomain each so they do not race. This is the project's second global
+  after `PlaybackIntentBridge`.
+- `AVPlayer` does not load through `URLProtocol`; device books reach the player
+  through the same `localTracksProvider` path as downloads and the demo.
+- Playlists, collections and downloads are server features and are hidden here.
+- Several untagged audio files picked together import as **one** book; files
+  group by album tag otherwise. A book with no artist tag has no edition key and
+  will not merge with its ebook.
+- A catalogue that will not decode is moved aside (`catalogue.unreadable-*`),
+  never overwritten by an empty one.
+- Files open in Firelight through `CFBundleDocumentTypes` (rank Alternate, so it
+  is offered, never made the default). `AppEnvironment.receive` asks before
+  switching away from a real server.
+
+## Sound, continued
+
+The tap also carries a **volume leveller** (`LoudnessLeveler`) and a level
+meter. The leveller is plain Swift on purpose: a second audio unit chained
+behind the equalizer could only be judged by ear, this one is measured in
+tests. Its soft ceiling also stops the equalizer's boost clipping. **Skip
+silence** polls `AudioLevelMeter` ten times a second and doubles the player's
+rate (never past 4×, which the stats treat as a skip) through a pause longer
+than 0.4 s; "no audio flowed" is deliberately *not* silence, or every resume
+would race. `Synchronization.Atomic` carries the meter between the audio thread
+and the main actor.
+
+## The book page
+
+A book's own page leads with its cover: a large cover over a blurred copy of
+itself (`backdrop`, moved by `onScrollGeometryChange` so it scrolls away), a
+serif hero title, one wide Play button whose darker left portion is how far
+through you are, a row of action tiles, the description, and tappable chips for
+authors, narrators, series and genres. Descriptions are HTML; `HTMLText`
+reads the small subset they use. Chips push a `FacetSelection`, and **that
+destination is declared once at each stack's root** (Home, Browse, Search, the
+handoff sheet) and never in a screen that links to it — twice on one stack
+leaves the links dead. `FacetSplitting` splits "A, B" fields into people, so an
+author or narrator chip finds every book they are in, not only the exact
+line-up.
+
+## Listening history and the sleep timer
+
+**The journal is not just a sync queue.** History, statistics, the streak and
+the goals are all computed from it, so pruning it is deleting the listener's
+past. It used to keep the newest 40 entries per book — about ten minutes of
+listening — and the server's own writes were coming back over the socket as
+"Another device" entries that cut every listen into fragments and filled the
+window. Now: `ProgressEcho` recognises an echo (same place, within five
+minutes) and `receiveRemote` drops it before journaling; the session builder
+ignores any that are already there; `prune` keeps our own entries whole for 90
+days and thins older ones to one per ten minutes, keeps ten of another
+device's per book, and never touches anything not yet synced.
+
+`SleepTimerState` holds every rule of the timer. Two bugs worth knowing about:
+"end of chapter" re-read the chapter end from the *current* position on every
+tick, so it moved with playback and never fired; and a fixed timer kept
+counting while the book was paused. The chapter target is now fixed when the
+timer is set, a jump past it re-aims, and the countdown holds on pause.
+
+## Settings and steady scrolling
+
+Settings opens with the tip jar (`TipJarSection`), inline and not behind a
+row, because App Review could not find it four taps deep. After that it is
+ordered by how often a thing is touched: the account, then what
+changes while listening (skip lengths, smart rewind, time display — inline
+controls, not screens), then downloads, library, goals, appearance, admin,
+and last the rarely opened (troubleshooting). A sideways scroller
+inside a page that scrolls up and down uses `steadyHorizontalScroll()`: no
+bounce unless there is something to scroll to, and a direction lock so a drag
+that wanders off vertical does not drag the row. The Library's four facet
+capsules are a fixed row that does not scroll at all.
+
+## Reading along with the audiobook
+
+`AudioTextSync` lines the ebook up with the audiobook: how far through the
+audio is, to a first approximation, how far through the text. It is an
+estimate and named as one; where the listener has calibrated an edition for the
+print follow-along, the same audio window is applied here so the two agree.
+The reader opens `.resume`, `.beginning` or `.progression(p)`, and "read along"
+is a two-second tick that moves the page when the audio gets a page ahead.
+Following stops if the reader turns pages *themselves* — judged by the page
+having actually moved since the last tick, because a book that fits on one
+screen never "arrives" and would otherwise look like a reader walking off.
+
+Three things that were broken before this and are worth knowing:
+- **The saved reading position was never restored.** `EPUBReaderView` was
+  always handed `initialLocator: nil`; the position was written faithfully and
+  never read back. `ReaderController.initialLocator` now carries it.
+- **A tap on the EPUB never reached SwiftUI.** The book's web view takes every
+  touch, so the bars showed once at opening and could not come back. Taps
+  arrive through Readium's `didTapAt` now.
+- **A sample item must declare `media.ebookFormat`**, or `hasEbook` is false
+  and no Read button appears. The demo payloads omitted it.
+
+A vertical `ScrollView` pans sideways if any child asks for more width than it
+was given. The book page clamps its content with `containerRelativeFrame`.
+
+## Covers, author pictures and titles
+
+Covers are requested at `width=600` and cached by the *unsized* address, so the
+cache survives a size change; without a width ABS serves the original scan. A
+cover that fails for any reason except 404/400/410 is retried twice, because a
+placeholder used to stick until the screen was rebuilt. Author pictures come
+from `GET /api/libraries/:id/authors` (name → id, `imagePath` only says whether
+there is a picture) and `GET /api/authors/:id/image`; `AuthorDirectory` joins
+them to a book's author *names* and is kept on disk per server. Most authors
+have no picture, so initials are the normal look, not a fallback. The type is
+`ABSLibraryAuthor` because `ABSAuthor` is the search-result shape.
+`TitleCleaning` moves a trailing edition note ("(Dramatized Adaptation)") out of
+the title for display only; stored titles, search and edition matching are
+untouched. A `View` struct's static helpers are main-actor isolated: mark pure
+ones (`AuthorAvatar.initials`) `nonisolated`, or the test host crashes at the
+call and restarts, which shows as fewer tests run and a failed build.
+
+## Housekeeping learned the hard way
+
+- `scripts/build.sh test` does **not** regenerate the project. A new file under
+  `Tests/` is silently not compiled until `scripts/build.sh generate`; the
+  suite count not moving is the tell.
+- Changing a public signature in one package target can leave a **stale module
+  cache** in the next: `cannot find type` or an `Undefined symbol` at link time
+  that the plain app build does not show. `xcodebuild clean`, then retest.
+- Catalog keys that differ only by trailing punctuation collide too
+  ("Remove from this device" / "…device?"). Check against the symbol, not the
+  string.
+- `@MainActor` classes' static helpers are main-actor isolated: pure helpers a
+  synchronous test calls (`ListsController.cleanedName`) must be `nonisolated`.
+- `UnsafeMutableAudioBufferListPointer` lives in `CoreAudio`, and is built with
+  `AudioBufferList.allocate(maximumBuffers:)`.
 
 ## Rules that are not negotiable
 

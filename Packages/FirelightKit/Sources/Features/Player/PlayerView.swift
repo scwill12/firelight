@@ -1,4 +1,5 @@
 import DesignSystem
+import Persistence
 import PlaybackKit
 import ReaderKit
 import SwiftUI
@@ -119,7 +120,13 @@ struct PlayerView: View {
                 showsChapterMarks: player.timeDisplay == .book,
                 accent: palette.accent.color,
                 onScrub: { player.seek(to: $0) },
-                onToggleScope: { player.toggleTimeDisplay() }
+                onToggleScope: { player.toggleTimeDisplay() },
+                counterpoint: Self.counterpoint(
+                    display: player.timeDisplay,
+                    position: player.position,
+                    chapters: player.chapters,
+                    bookDuration: player.duration
+                )
             )
             .padding(.horizontal, Spacing.xl)
             .animation(Motion.animation(reduceMotion: reduceMotion), value: player.timeDisplay)
@@ -194,7 +201,7 @@ struct PlayerView: View {
 
     private var titles: some View {
         VStack(spacing: Spacing.xs) {
-            Text(verbatim: player.title)
+            Text(verbatim: TitleCleaning.parts(of: player.title).title)
                 .font(Typography.itemTitle)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
@@ -202,12 +209,28 @@ struct PlayerView: View {
             // The chapter, then the author — in that order, because the
             // chapter is the thing that changes while you listen. The book
             // title was previously printed twice when the author was missing.
+            //
+            // The name is also the way in: the thing you are reading is a
+            // better target than an icon in a row of five, and it is where
+            // the question "what chapter is this?" already has your eye.
             if let chapter = player.currentChapter?.title, !chapter.isEmpty {
-                Text(verbatim: chapter)
+                Button { isShowingChapters = true } label: {
+                    Label {
+                        Text(verbatim: chapter)
+                    } icon: {
+                        Image(systemName: "list.bullet.indent")
+                    }
                     .font(Typography.itemSubtitle)
                     .foregroundStyle(palette.primaryText.color.opacity(0.85))
                     .multilineTextAlignment(.center)
                     .lineLimit(1)
+                    .padding(.horizontal, Spacing.m)
+                    .padding(.vertical, Spacing.xs)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(player.chapters.isEmpty)
+                .accessibilityLabel(L("Chapter: \(chapter). Choose a chapter"))
             }
 
             if let author = player.author, !author.isEmpty {
@@ -290,14 +313,6 @@ struct PlayerView: View {
             ) { isShowingSpeed = true }
 
             secondaryButton(
-                systemImage: "list.bullet.indent",
-                caption: L("Chapters"),
-                label: L("Chapters"),
-                isHighlighted: false
-            ) { isShowingChapters = true }
-            .disabled(player.chapters.isEmpty)
-
-            secondaryButton(
                 systemImage: "bookmark",
                 caption: L("Save"),
                 label: L("Add a bookmark here")
@@ -346,6 +361,29 @@ struct PlayerView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    /// The clock the scrubber is not showing.
+    ///
+    /// Pure and `nonisolated` so the wording is testable without a player:
+    /// whichever scope the bar spans, the other one is still on screen.
+    nonisolated static func counterpoint(
+        display: TimeDisplay,
+        position: TimeInterval,
+        chapters: ChapterTimeline,
+        bookDuration: TimeInterval
+    ) -> String? {
+        switch display {
+        case .book:
+            guard let chapter = chapters.chapter(at: position), chapter.duration > 0 else { return nil }
+            let into = max(0, position - chapter.start)
+            let left = max(0, chapter.end - position)
+            return L("Chapter \(PlaybackController.timecode(into)) · −\(PlaybackController.timecode(left))")
+        case .chapter:
+            guard bookDuration > 0 else { return nil }
+            let left = max(0, bookDuration - position)
+            return L("Book \(PlaybackController.timecode(position)) · −\(PlaybackController.timecode(left))")
+        }
     }
 
     private var sleepLabel: String {

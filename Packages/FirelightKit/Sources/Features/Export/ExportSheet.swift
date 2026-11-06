@@ -18,8 +18,15 @@ struct ExportSheet: View {
     @State private var isShowingShareSheet = false
     @State private var isShowingMail = false
     @State private var isShowingSenderNotice = false
-    @AppStorage("firelight.kindleAddress") private var kindleAddress = ""
+    @State private var devices: [KindleDevice] = []
+    @State private var selectedDeviceID: UUID?
     @AppStorage("firelight.kindleNoticeSeen") private var hasSeenSenderNotice = false
+
+    private let kindles = KindleDeviceStore()
+
+    private var selectedDevice: KindleDevice? {
+        devices.first { $0.id == selectedDeviceID }
+    }
 
     private var format: EbookFormat? {
         item.ebookFormat.flatMap(EbookFormatDetector.format(forFileExtension:))
@@ -29,7 +36,7 @@ struct ExportSheet: View {
         KindleDelivery.check(
             format: format,
             fileSizeBytes: fileSize,
-            kindleAddress: kindleAddress,
+            kindleAddress: selectedDevice?.address,
             canSendMail: MFMailComposeViewController.canSendMail()
         )
     }
@@ -52,18 +59,26 @@ struct ExportSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button(L("Done")) { dismiss() } }
             }
-            .task { await prepare() }
+            .task {
+                // An address saved before Kindles had names becomes the first
+                // entry rather than being lost.
+                kindles.adoptLegacyAddress(named: L("My Kindle"))
+                devices = kindles.devices()
+                selectedDeviceID = kindles.preferred()?.id
+                await prepare()
+            }
             .sheet(isPresented: $isShowingShareSheet) {
                 if let fileURL { ShareSheet(items: [fileURL]) }
             }
             .sheet(isPresented: $isShowingMail) {
                 if let fileURL {
                     MailComposeView(
-                        recipient: kindleAddress,
+                        recipient: selectedDevice?.address ?? "",
                         subject: KindleDelivery.subject(forBookTitle: item.title),
                         attachment: fileURL,
                         mimeType: format == .pdf ? "application/pdf" : "application/epub+zip"
-                    ) { _ in
+                    ) { sent in
+                        if sent, let selectedDeviceID { kindles.lastUsedID = selectedDeviceID }
                         isShowingMail = false
                     }
                 }
@@ -105,32 +120,45 @@ struct ExportSheet: View {
             }
 
             Section {
-                Button {
-                    if hasSeenSenderNotice {
-                        isShowingMail = true
-                    } else {
-                        isShowingSenderNotice = true
+                if devices.isEmpty {
+                    NavigationLink {
+                        KindleDevicesView()
+                    } label: {
+                        Label(L("Add a Kindle"), systemImage: "plus")
                     }
-                } label: {
-                    Label(L("Send to Kindle"), systemImage: "envelope")
-                }
-                .disabled(refusal != nil)
+                } else {
+                    // Named, because nobody recognises their own @kindle.com
+                    // address and certainly not anyone else's.
+                    Picker(L("Send to"), selection: $selectedDeviceID) {
+                        ForEach(devices) { device in
+                            Text(verbatim: device.displayName).tag(Optional(device.id))
+                        }
+                    }
 
-                if let refusal {
-                    Text(verbatim: refusal.message)
-                        .font(Typography.caption)
-                        .foregroundStyle(Palette.notice)
-                }
+                    Button {
+                        if hasSeenSenderNotice {
+                            isShowingMail = true
+                        } else {
+                            isShowingSenderNotice = true
+                        }
+                    } label: {
+                        Label(
+                            selectedDevice.map { L("Send to \($0.displayName)") } ?? L("Send to Kindle"),
+                            systemImage: "envelope"
+                        )
+                    }
+                    .disabled(refusal != nil)
 
-                TextField(L("Kindle email address"), text: $kindleAddress)
-                    .textContentType(.emailAddress)
-                    .keyboardType(.emailAddress)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    if let refusal {
+                        Text(verbatim: refusal.message)
+                            .font(Typography.caption)
+                            .foregroundStyle(Palette.notice)
+                    }
+                }
             } header: {
                 Text(L("Kindle"))
             } footer: {
-                Text(L("Saved on this device only. Firelight never sends it anywhere but your own mail app."))
+                Text(L("Kindles are managed in Settings. Firelight hands the book to your own mail app and never sends it anywhere itself."))
             }
         }
     }

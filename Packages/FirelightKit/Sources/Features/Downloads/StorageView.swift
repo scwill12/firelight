@@ -9,6 +9,15 @@ struct StorageView: View {
 
     private var downloads: DownloadsController { environment.downloads }
 
+    private var capChoices: [Int] { SmartDownloadRules.capChoicesGB }
+
+    /// The stored cap snapped to a choice the picker has, so a value written
+    /// by a future build still shows something selected.
+    private var capChoice: Int {
+        let gigabytes = Int(downloads.rules.storageCapBytes / 1_000_000_000)
+        return capChoices.min { abs($0 - gigabytes) < abs($1 - gigabytes) } ?? capChoices[0]
+    }
+
     private var sorted: [DownloadSummary] {
         sortBySize
             ? downloads.downloads.sorted { $0.bytesDownloaded > $1.bytesDownloaded }
@@ -59,6 +68,32 @@ struct StorageView: View {
             }
 
             Section {
+                Toggle(L("Limit storage"), isOn: Binding(
+                    get: { downloads.rules.isStorageCapEnabled },
+                    set: { downloads.rules.isStorageCapEnabled = $0 }
+                ))
+                if downloads.rules.isStorageCapEnabled {
+                    Picker(L("Keep downloads under"), selection: Binding(
+                        get: { capChoice },
+                        set: { downloads.rules.storageCapBytes = Int64($0) * 1_000_000_000 }
+                    )) {
+                        ForEach(capChoices, id: \.self) { gigabytes in
+                            Text(L("\(gigabytes) GB")).tag(gigabytes)
+                        }
+                    }
+                    if downloads.isOverStorageCap {
+                        Label(L("Over the limit. Only finished books are cleared, so nothing else was removed."), systemImage: "exclamationmark.triangle")
+                            .font(Typography.caption)
+                            .foregroundStyle(Palette.notice)
+                    }
+                }
+            } header: {
+                Text(L("Storage limit"))
+            } footer: {
+                Text(L("When downloads pass the limit, the books you finished longest ago are removed first. Books you are still listening to are never removed."))
+            }
+
+            Section {
                 if sorted.isEmpty {
                     Text(L("Nothing downloaded yet"))
                         .foregroundStyle(Palette.secondaryText)
@@ -87,6 +122,7 @@ struct StorageView: View {
                 }
             }
         }
+        .firelightPage()
         .navigationTitle(Text(L("Storage")))
         .navigationBarTitleDisplayMode(.inline)
         .task { await downloads.reload() }

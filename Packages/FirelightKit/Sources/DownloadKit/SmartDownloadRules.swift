@@ -14,13 +14,21 @@ public struct SmartDownloadRules: Sendable, Hashable, Codable {
     public var isAutoRemoveEnabled: Bool
     /// Default on, per the spec: nobody wants a 2 GB book on cellular.
     public var wifiOnly: Bool
+    /// Finished downloads are cleared, oldest first, once downloads pass this.
+    public var isStorageCapEnabled: Bool
+    public var storageCapBytes: Int64
+
+    /// The caps the picker offers, in gigabytes.
+    public static let capChoicesGB: [Int] = [2, 5, 10, 20, 50]
 
     public static let `default` = SmartDownloadRules(
         nextInSeriesThreshold: 0.8,
         removeFinishedAfterDays: 7,
         isAutoDownloadEnabled: false,
         isAutoRemoveEnabled: false,
-        wifiOnly: true
+        wifiOnly: true,
+        isStorageCapEnabled: false,
+        storageCapBytes: Int64(10) * 1_000_000_000
     )
 
     public init(
@@ -28,13 +36,34 @@ public struct SmartDownloadRules: Sendable, Hashable, Codable {
         removeFinishedAfterDays: Int,
         isAutoDownloadEnabled: Bool,
         isAutoRemoveEnabled: Bool,
-        wifiOnly: Bool
+        wifiOnly: Bool,
+        isStorageCapEnabled: Bool = false,
+        storageCapBytes: Int64 = Int64(10) * 1_000_000_000
     ) {
         self.nextInSeriesThreshold = nextInSeriesThreshold
         self.removeFinishedAfterDays = removeFinishedAfterDays
         self.isAutoDownloadEnabled = isAutoDownloadEnabled
         self.isAutoRemoveEnabled = isAutoRemoveEnabled
         self.wifiOnly = wifiOnly
+        self.isStorageCapEnabled = isStorageCapEnabled
+        self.storageCapBytes = max(0, storageCapBytes)
+    }
+
+    /// Settings written by an older build lack the cap. Decoding them with the
+    /// synthesised initialiser would throw, and the caller treats a throw as
+    /// "no settings", silently resetting everything the listener had chosen.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let base = Self.default
+        self.init(
+            nextInSeriesThreshold: try container.decodeIfPresent(Double.self, forKey: .nextInSeriesThreshold) ?? base.nextInSeriesThreshold,
+            removeFinishedAfterDays: try container.decodeIfPresent(Int.self, forKey: .removeFinishedAfterDays) ?? base.removeFinishedAfterDays,
+            isAutoDownloadEnabled: try container.decodeIfPresent(Bool.self, forKey: .isAutoDownloadEnabled) ?? base.isAutoDownloadEnabled,
+            isAutoRemoveEnabled: try container.decodeIfPresent(Bool.self, forKey: .isAutoRemoveEnabled) ?? base.isAutoRemoveEnabled,
+            wifiOnly: try container.decodeIfPresent(Bool.self, forKey: .wifiOnly) ?? base.wifiOnly,
+            isStorageCapEnabled: try container.decodeIfPresent(Bool.self, forKey: .isStorageCapEnabled) ?? base.isStorageCapEnabled,
+            storageCapBytes: try container.decodeIfPresent(Int64.self, forKey: .storageCapBytes) ?? base.storageCapBytes
+        )
     }
 
     /// The minimum a candidate needs for the rules to reason about it.
@@ -46,6 +75,8 @@ public struct SmartDownloadRules: Sendable, Hashable, Codable {
         public let isFinished: Bool
         public let isDownloaded: Bool
         public let finishedAt: Date?
+        /// What the download occupies on disk. Zero when it is not downloaded.
+        public let bytes: Int64
 
         public init(
             itemID: String,
@@ -54,7 +85,8 @@ public struct SmartDownloadRules: Sendable, Hashable, Codable {
             progressFraction: Double,
             isFinished: Bool,
             isDownloaded: Bool,
-            finishedAt: Date? = nil
+            finishedAt: Date? = nil,
+            bytes: Int64 = 0
         ) {
             self.itemID = itemID
             self.seriesBaseName = seriesBaseName
@@ -63,6 +95,7 @@ public struct SmartDownloadRules: Sendable, Hashable, Codable {
             self.isFinished = isFinished
             self.isDownloaded = isDownloaded
             self.finishedAt = finishedAt
+            self.bytes = bytes
         }
     }
 
@@ -112,6 +145,49 @@ public struct SmartDownloadRules: Sendable, Hashable, Codable {
             }
             .map(\.itemID)
             .sorted()
+    }
+
+    /// Which finished downloads to clear to bring storage back under the cap.
+    ///
+    /// Only books that are *finished* are ever offered. A cap that deleted the
+    /// book you are halfway through, or the one you queued for tomorrow's
+    /// drive, would be worse than no cap, so when finished books are not
+    /// enough the downloads stay over the limit and the screen says so.
+    /// Oldest finish goes first; a book with no finish date goes last, since
+    /// nothing says how long it has been sitting there.
+    public func itemsToEvict(from candidates: [Candidate]) -> [String] {
+        guard isStorageCapEnabled, storageCapBytes > 0 else { return [] }
+
+        var used = candidates.filter(\.isDownloaded).reduce(Int64(0)) { $0 + $1.bytes }
+        guard used > storageCapBytes else { return [] }
+
+        let evictable = candidates
+            .filter { $0.isDownloaded && $0.isFinished }
+            .sorted {
+                switch ($0.finishedAt, $1.finishedAt) {
+                case let (lhs?, rhs?): lhs != rhs ? lhs < rhs : $0.itemID < $1.itemID
+                case (_?, nil): true
+                case (nil, _?): false
+                case (nil, nil): $0.itemID < $1.itemID
+                }
+            }
+
+        var result: [String] = []
+        for candidate in evictable where used > storageCapBytes {
+            result.append(candidate.itemID)
+            used -= candidate.bytes
+        }
+        return result
+    }
+
+    /// Whether the downloads are over the cap and nothing is left to clear.
+    public func isOverCapWithNothingToClear(from candidates: [Candidate]) -> Bool {
+        guard isStorageCapEnabled, storageCapBytes > 0 else { return false }
+        let used = candidates.filter(\.isDownloaded).reduce(Int64(0)) { $0 + $1.bytes }
+        let cleared = itemsToEvict(from: candidates).reduce(Int64(0)) { total, id in
+            total + (candidates.first { $0.itemID == id }?.bytes ?? 0)
+        }
+        return used - cleared > storageCapBytes
     }
 
     /// Whether a download may start on the current connection.

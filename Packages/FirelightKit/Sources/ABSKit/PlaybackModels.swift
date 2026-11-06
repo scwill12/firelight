@@ -167,6 +167,28 @@ public struct PlaybackSessionRequest: Sendable, Hashable, Codable {
     }
 }
 
+/// The bookmark list endpoints, in whichever shape the server sends.
+///
+/// Audiobookshelf's source answers `GET /api/me/bookmarks[/:id]` with
+/// `{ "bookmarks": [...] }`. The client used to decode a bare array, which
+/// fails against that and — because the caller turns a failure into an empty
+/// list — would have shown "No bookmarks yet" on a server full of them. Older
+/// servers and the test mock sent the bare array, so both are accepted.
+public struct ABSBookmarkList: Sendable, Decodable {
+    public let bookmarks: [ABSBookmark]
+
+    private enum CodingKeys: String, CodingKey { case bookmarks }
+
+    public init(from decoder: any Decoder) throws {
+        if let keyed = try? decoder.container(keyedBy: CodingKeys.self),
+           keyed.contains(.bookmarks) {
+            bookmarks = try keyed.decode([ABSBookmark].self, forKey: .bookmarks)
+        } else {
+            bookmarks = try decoder.singleValueContainer().decode([ABSBookmark].self)
+        }
+    }
+}
+
 /// A position the user saved, with an optional note.
 public struct ABSBookmark: Sendable, Hashable, Codable, Identifiable {
     public let libraryItemId: String?

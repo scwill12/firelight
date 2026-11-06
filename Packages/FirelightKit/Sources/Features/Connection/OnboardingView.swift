@@ -24,6 +24,7 @@ public struct OnboardingView: View {
     @State private var checkTask: Task<Void, Never>?
     @State private var isSigningIn = false
     @State private var isStartingDemo = false
+    @State private var isStartingDevice = false
     @State private var isShowingInvitation = false
     @State private var errorMessage: String?
 
@@ -252,9 +253,23 @@ public struct OnboardingView: View {
                     Label(L("Look around first"), systemImage: "binoculars")
                 }
             }
-            .disabled(isStartingDemo || isSigningIn)
+            .disabled(isStartingDemo || isSigningIn || isStartingDevice)
+
+            Button {
+                Task { await startDeviceLibrary() }
+            } label: {
+                if isStartingDevice {
+                    HStack(spacing: Spacing.s) {
+                        ProgressView()
+                        Text(L("Opening…"))
+                    }
+                } else {
+                    Label(L("Use files on this device"), systemImage: "iphone")
+                }
+            }
+            .disabled(isStartingDemo || isSigningIn || isStartingDevice)
         } footer: {
-            Text(L("Opens a small sample library so you can see how Firelight works. Nothing is downloaded and no server is contacted. You can add your own server afterwards."))
+            Text(L("The sample library shows how Firelight works; nothing is downloaded and no server is contacted. Files on this device needs no server at all: add audiobooks and ebooks you already have, or open one someone sent you. You can add a server afterwards."))
         }
     }
 
@@ -322,6 +337,18 @@ public struct OnboardingView: View {
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? "The sample library couldn't be opened."
+        }
+    }
+
+    private func startDeviceLibrary() async {
+        isStartingDevice = true
+        defer { isStartingDevice = false }
+        do {
+            _ = try await environment.session.startDeviceLibrary()
+            dismiss()
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription
+                ?? "The library on this device couldn't be opened."
         }
     }
 

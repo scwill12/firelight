@@ -129,18 +129,90 @@ public actor SwiftDataJournalStore: ProgressJournalStore {
         return try modelContext.fetch(descriptor).map(Self.entry(from:))
     }
 
-    /// Keeps the history useful without letting it grow without bound.
-    public func prune(keepingPerItem keep: Int = 40) async throws {
+    /// The newest position *this device* recorded, ignoring anything that came
+    /// from the server. What an incoming position is compared against to see
+    /// whether it is only our own write coming back.
+    public func latestLocalPosition(forItemID itemID: String, episodeID: String?) async throws -> ProgressPosition? {
+        let local = ProgressJournalEntry.Origin.local.rawValue
+        var descriptor = FetchDescriptor<JournalEntryRecord>(
+            predicate: Self.predicate(itemID: itemID, episodeID: episodeID),
+            sortBy: [SortDescriptor(\.positionUpdatedAt, order: .reverse)]
+        )
+        // Echoes can outnumber our own entries many times over in an older
+        // journal, so look a good way back rather than at the newest handful.
+        descriptor.fetchLimit = 400
+        return try modelContext.fetch(descriptor)
+            .first { $0.originRaw == local }
+            .map(Self.position(from:))
+    }
+
+    /// Keeps the journal useful without letting it grow without bound.
+    ///
+    /// The journal is not only a sync queue. The history screen, the
+    /// statistics, the streak and the goals are all computed from it, so
+    /// pruning it hard is deleting the listener's past. An earlier version
+    /// kept the newest **40 entries per book** — about ten minutes of
+    /// listening at the sync interval — which is how a listening history ended
+    /// up reaching back no further than the last sitting.
+    ///
+    /// What it does now, never touching anything that has not reached the
+    /// server:
+    /// - **Echoes** of our own writes are deleted. They add nothing and, left
+    ///   in, made up most of the journal.
+    /// - **Other devices' positions** are kept ten per book: the latest few
+    ///   are what a conflict is decided from.
+    /// - **Our own entries** are kept in full for `keepingFullDays` days, and
+    ///   after that thinned to one every ten minutes. Thinning preserves what
+    ///   the statistics measure — how far the position moved, and when — at a
+    ///   fraction of the size.
+    public func prune(
+        now: Date = .now,
+        keepingFullDays: Int = 90,
+        remotePerItem: Int = 10
+    ) async throws {
+        let synced = ProgressJournalEntry.SyncState.synced.rawValue
+        let local = ProgressJournalEntry.Origin.local.rawValue
         let all = try modelContext.fetch(
             FetchDescriptor<JournalEntryRecord>(sortBy: [SortDescriptor(\.positionUpdatedAt, order: .reverse)])
         )
-        var counts: [String: Int] = [:]
+
+        func key(_ record: JournalEntryRecord) -> String { "\(record.itemID)/\(record.episodeID ?? "")" }
+
+        // Our own marks per book, oldest first, for the echo test.
+        var localMarks: [String: [ProgressEcho.Mark]] = [:]
+        for record in all.reversed() where record.originRaw == local {
+            localMarks[key(record), default: []].append(
+                ProgressEcho.Mark(at: record.positionUpdatedAt, position: record.currentTime)
+            )
+        }
+
+        let cutoff = now.addingTimeInterval(-TimeInterval(keepingFullDays) * 86_400)
+        var remoteKept: [String: Int] = [:]
+        var thinned = Set<String>()
         var removed = false
+
         for record in all {
-            let key = "\(record.itemID)/\(record.episodeID ?? "")"
-            counts[key, default: 0] += 1
-            // Never drop something that has not reached the server.
-            if counts[key]! > keep, record.syncStateRaw == ProgressJournalEntry.SyncState.synced.rawValue {
+            guard record.syncStateRaw == synced else { continue }
+            let itemKey = key(record)
+
+            if record.originRaw == local {
+                guard record.positionUpdatedAt < cutoff else { continue }
+                let bucket = "\(itemKey)/\(Int(record.positionUpdatedAt.timeIntervalSince1970 / 600))"
+                if !thinned.insert(bucket).inserted {
+                    modelContext.delete(record)
+                    removed = true
+                }
+                continue
+            }
+
+            let mark = ProgressEcho.Mark(at: record.positionUpdatedAt, position: record.currentTime)
+            if ProgressEcho.isEcho(mark, amongSorted: localMarks[itemKey] ?? []) {
+                modelContext.delete(record)
+                removed = true
+                continue
+            }
+            remoteKept[itemKey, default: 0] += 1
+            if remoteKept[itemKey]! > remotePerItem {
                 modelContext.delete(record)
                 removed = true
             }

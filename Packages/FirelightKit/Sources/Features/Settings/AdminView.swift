@@ -16,6 +16,7 @@ struct AdminView: View {
     @State private var isWorking = false
     @State private var message: String?
     @State private var isShowingInvite = false
+    @State private var isShowingNewUser = false
 
     var body: some View {
         List {
@@ -106,14 +107,19 @@ struct AdminView: View {
                     .accessibilityElement(children: .combine)
                 }
                 Button {
+                    isShowingNewUser = true
+                } label: {
+                    Label(L("Create a user"), systemImage: "person.fill.badge.plus")
+                }
+                Button {
                     isShowingInvite = true
                 } label: {
-                    Label(L("Invite someone"), systemImage: "person.badge.plus")
+                    Label(L("Invite someone"), systemImage: "envelope.badge")
                 }
             } header: {
                 Text(L("Users"))
             } footer: {
-                Text(L("An invited account can download and read, and nothing else."))
+                Text(L("Create a user when you are with them and can choose a password. Invite someone to send a code they redeem themselves; an invited account can download and read, and nothing else."))
             }
 
             Section {
@@ -131,6 +137,9 @@ struct AdminView: View {
         .refreshable { await load() }
         .sheet(isPresented: $isShowingInvite, onDismiss: { Task { await load() } }) {
             InviteSomeoneView()
+        }
+        .sheet(isPresented: $isShowingNewUser, onDismiss: { Task { await load() } }) {
+            NewUserView()
         }
         .task { await load() }
     }

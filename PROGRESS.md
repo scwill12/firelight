@@ -3,8 +3,8 @@
 ## Where we are
 
 **Every phase is implemented except the watch app, which Cole dropped.** The app, widgets and
-share extension build clean with no warnings we introduced, and 307 unit tests
-pass across 59 suites. The app installs and launches on a simulator, and the
+share extension build clean with no warnings we introduced, and 561 unit tests
+pass across 96 suites. The app installs and launches on a simulator, and the
 API has been verified against a live 2.37.1 server.
 The watch target is written but cannot be compiled on this machine (see
 Blocked).
@@ -229,6 +229,33 @@ FoundationModels, and SMIL media-overlay parsing for Storyteller books.
 **Release prep** — README with the full licence table, CONTRIBUTING, issue
 templates, Weblate configuration, and a screenshots plan.
 
+## What the polish pass added (2026-10-30)
+
+Seven requested additions, of which three turned out to exist already:
+per-book speed (`PlaybackSettingsStore.rate(forItemID:)`), bookmarks (add, list,
+jump, delete) and next-in-series / auto-remove downloads. What was built:
+
+- **Download storage cap** — finished books only, oldest finish first; an
+  over-cap library of unfinished books is reported, not trimmed.
+- **Bookmarks** — edit the note, share it as text, share a 30 s clip cut from
+  downloaded files, and a screen of every bookmark across the library. Fixed the
+  list decoding (see CLAUDE.md, "Lists").
+- **Playlists and collections** — browse, create, add, remove, rename, delete.
+  Not exercised against a live server; the mock follows the controllers' source.
+- **One page per title** — audiobook and ebook together, Play / Read / Send to
+  Kindle, lists collapse them (setting on by default).
+- **Listening goals** — daily minutes and yearly books, a Goals screen and a
+  widget.
+- **Voice levelling and silence skipping** beside the equalizer.
+- **Library on this device** — no server needed; import from Files or "Open in".
+
+Verified on the iPhone 16 simulator: onboarding entry, import of an audiobook
+and two ebooks, merged title page, the EPUB opening from the device library,
+progress saved after playback, the tap's level meter reading real audio blocks,
+and silence skipping taking the player to 2× and back (with the threshold
+temporarily lowered; the demo voice has no pause over 0.3 s). **Nothing has been
+listened to**, and none of it has run on a device.
+
 ## Decisions, and why
 
 **Only highlights sync through iCloud.** They are the only thing in the app the
@@ -244,6 +271,21 @@ so all of them gained defaults. And `cloudKitDatabase` defaults to
 the moment the entitlement was added — including the library cache, which
 CloudKit refuses outright, so the app failed to open its database at all. Every
 non-synced configuration now says `.none` explicitly.
+
+**The equalizer runs inside an `MTAudioProcessingTap`, and attaches nothing
+until it is switched on.** `AVPlayer` has no equalizer, and a tap carrying
+Apple's `NBandEQ` is the only seam into its audio. Attaching one means reading
+the file's track table to learn its track id, which on a streamed book is an
+HTTP round trip per file — so no tap exists while the feature is off, and when
+it is on only the item playing and the next two get one. Switching it back off
+flattens and bypasses the taps rather than detaching them, because taking a
+mix off a playing item rebuilds the audio graph and that is audible.
+
+**`audioTimePitchAlgorithm` is left alone on purpose.** It looked like a gap —
+nothing in the app sets it, and speech at 1.75× is exactly what the setting is
+for. It is not a gap: for anything linked on or after iOS 15 the playback
+default is already `.timeDomain`, the algorithm the SDK header calls "suitable
+for voice". Setting it by hand would have been a no-op that read like a fix.
 
 **DRM is detected in Swift, not JavaScript.** The encryption flag is twelve
 bytes into the PalmDOC header. Finding out a book is locked *after* spinning up

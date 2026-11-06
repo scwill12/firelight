@@ -16,6 +16,7 @@ private func item(
     sequence: Double? = nil,
     duration: TimeInterval = 36_000,
     addedAt: Date = Date(timeIntervalSince1970: 1_600_000_000),
+    released: Date? = nil,
     progress: Double = 0,
     finished: Bool = false,
     lastUpdate: Date? = nil,
@@ -36,6 +37,8 @@ private func item(
         seriesSequence: sequence,
         genres: [],
         publishedYear: nil,
+        releasedAt: released,
+        releasePrecision: released == nil ? nil : .day,
         summary: nil,
         duration: duration,
         sizeBytes: 0,
@@ -205,6 +208,56 @@ struct SmartShelfBuilderTests {
         for shelf in builder.shelves(from: many, now: now) {
             #expect(shelf.items.count <= 10)
         }
+    }
+
+    @Test("New releases goes by publication date, not by when the file landed")
+    func newReleasesUsesPublicationDate() {
+        let justOut = item(
+            id: "new",
+            title: "Just Out",
+            addedAt: now.addingTimeInterval(-5 * 365 * 24 * 3600),
+            released: now.addingTimeInterval(-7 * 24 * 3600)
+        )
+        let oldBookAddedToday = item(
+            id: "old",
+            title: "A Classic",
+            addedAt: now,
+            released: Date(timeIntervalSince1970: 0)
+        )
+        let releases = builder.newReleases(from: [oldBookAddedToday, justOut], now: now)
+        #expect(releases.map(\.id) == ["new"])
+    }
+
+    @Test("Newest first")
+    func newReleasesAreOrdered() {
+        let week = item(id: "week", title: "A", released: now.addingTimeInterval(-7 * 24 * 3600))
+        let month = item(id: "month", title: "B", released: now.addingTimeInterval(-30 * 24 * 3600))
+        #expect(builder.newReleases(from: [month, week], now: now).map(\.id) == ["week", "month"])
+    }
+
+    @Test("A book with no publication date cannot be a new release")
+    func newReleasesNeedADate() {
+        #expect(builder.newReleases(from: [item(id: "a", title: "Undated")], now: now).isEmpty)
+    }
+
+    @Test("A date a little ahead is next month's book; years ahead is bad metadata")
+    func newReleasesLookahead() {
+        let soon = item(id: "soon", title: "Soon", released: now.addingTimeInterval(10 * 24 * 3600))
+        let nonsense = item(id: "nonsense", title: "Nonsense", released: now.addingTimeInterval(400 * 24 * 3600))
+        let releases = builder.newReleases(from: [soon, nonsense], now: now)
+        #expect(releases.map(\.id) == ["soon"])
+    }
+
+    @Test("Something already finished is not news")
+    func newReleasesSkipFinished() {
+        let done = item(
+            id: "done",
+            title: "Done",
+            released: now.addingTimeInterval(-24 * 3600),
+            progress: 1,
+            finished: true
+        )
+        #expect(builder.newReleases(from: [done], now: now).isEmpty)
     }
 
     @Test("Pick something for me prefers what you haven't started")

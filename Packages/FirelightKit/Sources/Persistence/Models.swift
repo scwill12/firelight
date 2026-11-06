@@ -1,100 +1,52 @@
 import Foundation
 import SwiftData
 
-/// Schema v1: servers and accounts only, as Phase 0 shipped it.
-public enum SchemaV1: VersionedSchema {
-    public static var versionIdentifier: Schema.Version { Schema.Version(1, 0, 0) }
-
-    public static var models: [any PersistentModel.Type] {
-        [ServerRecord.self, UserRecord.self]
-    }
-}
-
-/// Schema v2 adds the library cache. Purely additive, so the migration is
-/// lightweight and nobody loses their servers on upgrade.
-public enum SchemaV2: VersionedSchema {
-    public static var versionIdentifier: Schema.Version { Schema.Version(2, 0, 0) }
-
-    public static var models: [any PersistentModel.Type] {
-        [ServerRecord.self, UserRecord.self, CachedLibrary.self, CachedItem.self]
-    }
-}
-
-/// Schema v3 adds the progress journal. Additive again — and this one holds
-/// positions that exist nowhere else when the user is offline, so a botched
-/// migration here is lost listening, not a slow first launch.
-public enum SchemaV3: VersionedSchema {
-    public static var versionIdentifier: Schema.Version { Schema.Version(3, 0, 0) }
-
-    public static var models: [any PersistentModel.Type] {
-        [ServerRecord.self, UserRecord.self, CachedLibrary.self, CachedItem.self, JournalEntryRecord.self]
-    }
-}
-
-/// Always migrate forward through stages; never mutate a released schema in
-/// place. Offline progress lives in this store from Phase 4 on, so a failed
-/// migration is data loss, not an inconvenience.
-public enum FirelightMigrationPlan: SchemaMigrationPlan {
-    public static var schemas: [any VersionedSchema.Type] {
-        [SchemaV1.self, SchemaV2.self, SchemaV3.self, SchemaV4.self, SchemaV5.self, SchemaV6.self, SchemaV7.self]
-    }
-
-    public static var stages: [MigrationStage] {
-        [
-            .lightweight(fromVersion: SchemaV1.self, toVersion: SchemaV2.self),
-            .lightweight(fromVersion: SchemaV2.self, toVersion: SchemaV3.self),
-            .lightweight(fromVersion: SchemaV3.self, toVersion: SchemaV4.self),
-            .lightweight(fromVersion: SchemaV4.self, toVersion: SchemaV5.self),
-            .lightweight(fromVersion: SchemaV5.self, toVersion: SchemaV6.self),
-            .lightweight(fromVersion: SchemaV6.self, toVersion: SchemaV7.self),
-        ]
-    }
-}
-
-/// Schema v4 adds downloads. Additive again.
-public enum SchemaV4: VersionedSchema {
-    public static var versionIdentifier: Schema.Version { Schema.Version(4, 0, 0) }
-
-    public static var models: [any PersistentModel.Type] {
-        [
-            ServerRecord.self, UserRecord.self, CachedLibrary.self, CachedItem.self,
-            JournalEntryRecord.self, DownloadRecord.self, DownloadedFile.self,
-        ]
-    }
-}
-
-/// Schema v5 adds highlights. These are the user's own writing and exist
-/// nowhere else, so this table is as precious as the journal.
-public enum SchemaV5: VersionedSchema {
-    public static var versionIdentifier: Schema.Version { Schema.Version(5, 0, 0) }
-
-    public static var models: [any PersistentModel.Type] {
-        [
-            ServerRecord.self, UserRecord.self, CachedLibrary.self, CachedItem.self,
-            JournalEntryRecord.self, DownloadRecord.self, DownloadedFile.self,
-            HighlightRecord.self,
-        ]
-    }
-}
-
-/// Schema v6 adds podcast episodes.
-public enum SchemaV6: VersionedSchema {
-    public static var versionIdentifier: Schema.Version { Schema.Version(6, 0, 0) }
-
-    public static var models: [any PersistentModel.Type] {
-        [
-            ServerRecord.self, UserRecord.self, CachedLibrary.self, CachedItem.self,
-            JournalEntryRecord.self, DownloadRecord.self, DownloadedFile.self,
-            HighlightRecord.self, CachedEpisode.self,
-        ]
-    }
-}
-
-/// Schema v7 moves highlights into their own CloudKit-backed configuration.
+/// How the store's shape is allowed to change.
 ///
-/// They are the only thing in the app the user *wrote*; everything else is a
-/// cache of the server or can be rebuilt from it, and syncing a library cache
-/// through iCloud would be both pointless and slow.
+/// There is **no `SchemaMigrationPlan`**, and that is deliberate. The app had
+/// one — a ladder of `SchemaV1` to `SchemaV7`, one per feature that added a
+/// table, every stage `.lightweight` — and it was a fiction that cost a
+/// session to see through.
+///
+/// A `VersionedSchema` returns live Swift types. `SchemaV2.models` named
+/// `CachedItem.self`, which is *today's* `CachedItem`, not the two-field thing
+/// it was when v2 shipped. So the versions were never historical shapes; the
+/// only thing distinguishing one from the next was which types appeared in
+/// the list. Add a field to `CachedItem` and every version's checksum moves
+/// together, which is why v6 and v7 — identical lists — collapsed into one
+/// version as far as SwiftData was concerned, and why the plan was then
+/// rejected with `Duplicate version checksums detected`. That arrives as an
+/// uncaught `NSException` while the container opens, so the app terminates at
+/// launch and no `catch` can intervene. It had been latent for two releases:
+/// the plan is only validated when a migration has actual work to do.
+///
+/// Dropping it loses nothing. Every stage was `.lightweight`, which is exactly
+/// what SwiftData does on its own when no plan is given: add a column, drop a
+/// column, add a table. The ladder was documentation wearing a load-bearing
+/// costume.
+///
+/// **The day a change is not lightweight** — renaming an attribute whose data
+/// must survive, splitting one field into two, changing a type — a real plan
+/// is needed, and a real plan means versioned *model definitions*, not
+/// versioned lists of the current ones: a `SchemaV8` enum with its own
+/// `@Model` types frozen inside it, and a `.custom` stage that maps old to
+/// new. Anything less is this bug again.
+///
+/// Until then: adding an optional or defaulted property, or a whole new model,
+/// needs nothing here. `CurrentSchema` below is the one list to keep right.
+
+/// Schema v7 adds a book's publication date to the library cache, and splits
+/// the store in two.
+///
+/// Highlights are the only thing in the app the user *wrote*; everything else
+/// is a cache of the server or can be rebuilt from it, and syncing a library
+/// cache through iCloud would be both pointless and slow. They get their own
+/// store, and their own container — see `PersistenceController` for why the
+/// two cannot share a migration plan.
+///
+/// The publication date is what makes "new releases" mean what a reader means
+/// by it rather than when the file reached the server. Additive, and the cache
+/// is refetched on the next refresh anyway, so the fields simply arrive empty.
 public enum SchemaV7: VersionedSchema {
     public static var versionIdentifier: Schema.Version { Schema.Version(7, 0, 0) }
 

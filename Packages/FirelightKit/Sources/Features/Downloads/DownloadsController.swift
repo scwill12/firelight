@@ -11,6 +11,9 @@ import PlaybackKit
 public final class DownloadsController {
     public private(set) var downloads: [DownloadSummary] = []
     public private(set) var totalBytes: Int64 = 0
+    /// True when the cap is exceeded and every remaining download is one the
+    /// listener has not finished, which the cap will not touch.
+    public private(set) var isOverStorageCap = false
     public var rules: SmartDownloadRules {
         didSet { Self.save(rules) }
     }
@@ -121,6 +124,10 @@ public final class DownloadsController {
     public func applySmartRules(candidates: [LibraryItemSummary]) async {
         guard let store, let serverID else { return }
         let downloadedIDs = Set(downloads.filter(\.state.isComplete).map(\.itemID))
+        let bytesByID = Dictionary(
+            downloads.filter(\.state.isComplete).map { ($0.itemID, $0.bytesDownloaded) },
+            uniquingKeysWith: max
+        )
 
         var ruleCandidates: [SmartDownloadRules.Candidate] = []
         for item in candidates {
@@ -132,7 +139,8 @@ public final class DownloadsController {
                 progressFraction: item.progressFraction,
                 isFinished: item.isFinished,
                 isDownloaded: downloadedIDs.contains(item.id),
-                finishedAt: finishedAt
+                finishedAt: finishedAt,
+                bytes: bytesByID[item.id] ?? 0
             ))
         }
 
@@ -140,9 +148,30 @@ public final class DownloadsController {
             guard let item = candidates.first(where: { $0.id == itemID }) else { continue }
             _ = await download(item: item, automatic: true)
         }
-        for itemID in rules.itemsToRemove(from: ruleCandidates) {
+        let aged = Set(rules.itemsToRemove(from: ruleCandidates))
+        for itemID in aged.sorted() {
             await remove(itemID: itemID)
         }
+
+        // The cap runs last, on what is left, so a book the age rule already
+        // cleared is not counted twice.
+        let remaining = ruleCandidates.map { candidate -> SmartDownloadRules.Candidate in
+            let removed = aged.contains(candidate.itemID)
+            return SmartDownloadRules.Candidate(
+                itemID: candidate.itemID,
+                seriesBaseName: candidate.seriesBaseName,
+                seriesSequence: candidate.seriesSequence,
+                progressFraction: candidate.progressFraction,
+                isFinished: candidate.isFinished,
+                isDownloaded: candidate.isDownloaded && !removed,
+                finishedAt: candidate.finishedAt,
+                bytes: candidate.bytes
+            )
+        }
+        for itemID in rules.itemsToEvict(from: remaining) {
+            await remove(itemID: itemID)
+        }
+        isOverStorageCap = rules.isOverCapWithNothingToClear(from: remaining)
     }
 
     /// Records when a book was finished, which the tidy-up rule needs.

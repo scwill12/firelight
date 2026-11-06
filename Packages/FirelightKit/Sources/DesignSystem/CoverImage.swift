@@ -24,9 +24,39 @@ public struct CoverConfiguration: Sendable, Equatable {
         self.headers = headers
     }
 
+    /// The widest a cover is ever drawn is the book page's, about 260 pt, which
+    /// is 780 px on a 3x screen. Asking for 600 keeps it sharp where it is
+    /// largest and still lets the server hand a phone something a tenth the
+    /// size of the original scan. Without a width ABS serves the full image,
+    /// and a shelf of multi-megabyte covers over a mobile connection is how a
+    /// cover times out into a placeholder.
+    public static let coverPixelWidth = 600
+    public static let authorPixelWidth = 240
+
     public func coverURL(itemID: String) -> URL? {
         guard let baseURL else { return nil }
         return baseURL.appending(path: "api/items/\(itemID)/cover")
+    }
+
+    /// The same address with the size asked for. What is cached on disk is
+    /// keyed by `coverURL` alone, so covers already stored stay valid.
+    func sizedCoverURL(itemID: String) -> URL? {
+        coverURL(itemID: itemID).map { Self.sized($0, width: Self.coverPixelWidth) }
+    }
+
+    public func authorImageURL(authorID: String) -> URL? {
+        guard let baseURL else { return nil }
+        return baseURL.appending(path: "api/authors/\(authorID)/image")
+    }
+
+    func sizedAuthorImageURL(authorID: String) -> URL? {
+        authorImageURL(authorID: authorID).map { Self.sized($0, width: Self.authorPixelWidth) }
+    }
+
+    static func sized(_ url: URL, width: Int) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "width", value: String(width))]
+        return components.url ?? url
     }
 }
 
@@ -80,16 +110,28 @@ public final class CoverImageProvider {
     }
 
     public func request(itemID: String) -> ImageRequest? {
-        guard let url = configuration.coverURL(itemID: itemID) else { return nil }
+        guard let identity = configuration.coverURL(itemID: itemID),
+              let url = configuration.sizedCoverURL(itemID: itemID) else { return nil }
+        return imageRequest(url: url, identity: identity)
+    }
+
+    /// An author's picture, or nil when there is no server to ask.
+    public func request(authorID: String) -> ImageRequest? {
+        guard let identity = configuration.authorImageURL(authorID: authorID),
+              let url = configuration.sizedAuthorImageURL(authorID: authorID) else { return nil }
+        return imageRequest(url: url, identity: identity)
+    }
+
+    private func imageRequest(url: URL, identity: URL) -> ImageRequest {
         var urlRequest = URLRequest(url: url)
         for (name, value) in configuration.headers {
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
         return ImageRequest(
             urlRequest: urlRequest,
-            // The cache key is the URL alone, so a cover survives a sign-in,
-            // a token rotation and an address switch.
-            userInfo: [.imageIdKey: url.absoluteString]
+            // The cache key is the address without its size, so a picture
+            // survives a sign-in, a token rotation and an address switch.
+            userInfo: [.imageIdKey: identity.absoluteString]
         )
     }
 }
@@ -237,6 +279,13 @@ public struct CoverImage: View {
     private let cornerRadius: CGFloat
 
     @Environment(\.coverImageProvider) private var provider
+    /// Bumped to ask the image view to try again after a failure that was not
+    /// "this book has no cover".
+    @State private var attempt = 0
+
+    /// A cover that fails once — a dropped connection, a server that was busy
+    /// resizing — used to stay a placeholder until the screen was rebuilt.
+    private static let retryDelays: [Duration] = [.seconds(2), .seconds(6)]
 
     public init(itemID: String, title: String, cornerRadius: CGFloat = Radius.cover) {
         self.itemID = itemID
@@ -259,9 +308,11 @@ public struct CoverImage: View {
                             image.resizable().aspectRatio(contentMode: .fill)
                         } else {
                             CoverPlaceholder(title: title, cornerRadius: cornerRadius)
+                                .task(id: state.error == nil ? -1 : attempt) { await retryIfWorthwhile(state.error) }
                         }
                     }
                     .pipeline(provider.pipeline)
+                    .id(attempt)
                 } else {
                     CoverPlaceholder(title: title, cornerRadius: cornerRadius)
                 }
@@ -269,5 +320,29 @@ public struct CoverImage: View {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .accessibilityHidden(true)
+    }
+}
+
+extension CoverImage {
+    /// Waits, then asks for the cover again — unless the server answered
+    /// plainly that there is none, which no amount of asking will change.
+    @MainActor
+    fileprivate func retryIfWorthwhile(_ error: Error?) async {
+        guard let error = error as? ImagePipeline.Error, Self.isWorthRetrying(error),
+              attempt < Self.retryDelays.count else { return }
+        try? await Task.sleep(for: Self.retryDelays[attempt])
+        guard !Task.isCancelled else { return }
+        attempt += 1
+    }
+
+    /// A 404 means no artwork; so does a 400 for a book the server cannot draw.
+    /// Everything else — a timeout, a reset, a 5xx, a 401 mid-rotation — is
+    /// worth another go.
+    static func isWorthRetrying(_ error: ImagePipeline.Error) -> Bool {
+        guard let underlying = error.dataLoadingError else { return false }
+        if case .statusCodeUnacceptable(let code)? = underlying as? DataLoader.Error {
+            return code != 404 && code != 400 && code != 410
+        }
+        return !(underlying is CancellationError)
     }
 }

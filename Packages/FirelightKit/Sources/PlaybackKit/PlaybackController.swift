@@ -40,9 +40,14 @@ public final class PlaybackController: PlaybackIntentHandling {
     public private(set) var timeDisplay: TimeDisplay = .default
     /// Whether to add a Live Activity to the lock screen's Now Playing.
     public private(set) var liveActivityPreference: LiveActivityPreference = .default
+    /// The equalizer curve, shared by every book.
+    public private(set) var equalizer: EqualizerSettings = .default
+    /// Volume levelling and silence skipping, shared by every book.
+    public private(set) var sound: SoundEnhancements = .default
 
     // Sleep timer
-    public private(set) var sleepMode: SleepTimerMode = .off
+    public var sleepMode: SleepTimerMode { sleepState.mode }
+    @ObservationIgnored private var sleepState = SleepTimerState()
     public private(set) var sleepRemaining: TimeInterval?
 
     public let engine = AudioEngine()
@@ -55,10 +60,13 @@ public final class PlaybackController: PlaybackIntentHandling {
     @ObservationIgnored private var baseURLProvider: @MainActor () -> URL?
     @ObservationIgnored private var tokenProvider: @MainActor () async -> String?
 
+    /// The files on disk when the book is downloaded, kept so a clip can be
+    /// cut from them. Empty when streaming: there is nothing local to cut.
+    @ObservationIgnored private var localTracks: [AudioEngine.ResolvedTrack] = []
+
     @ObservationIgnored private var session: ABSPlaybackSession?
     @ObservationIgnored private var sessionFailure: String?
     @ObservationIgnored private var pausedAt: Date?
-    @ObservationIgnored private var sleepEndsAt: Date?
     @ObservationIgnored private var lastSyncedAt: Date?
     @ObservationIgnored private var lastSyncedPosition: TimeInterval = 0
     @ObservationIgnored private var listenedSinceSync: TimeInterval = 0
@@ -98,6 +106,10 @@ public final class PlaybackController: PlaybackIntentHandling {
         self.smartRewind = settings.smartRewind
         self.timeDisplay = settings.timeDisplay
         self.liveActivityPreference = settings.liveActivityPreference
+        self.equalizer = settings.equalizer
+        engine.setEqualizer(settings.equalizer)
+        self.sound = settings.sound
+        engine.setSoundEnhancements(settings.sound)
 
         engine.onPositionChange = { [weak self] position in
             self?.handlePositionChange(position)
@@ -147,6 +159,7 @@ public final class PlaybackController: PlaybackIntentHandling {
         lastChapterIndex = nil
 
         let localTracks = await localTracksProvider?(itemID, episodeID) ?? []
+        self.localTracks = localTracks
         isPlayingOffline = !localTracks.isEmpty
 
         // Try the server for chapters and the authoritative position. A
@@ -216,6 +229,7 @@ public final class PlaybackController: PlaybackIntentHandling {
         }
         engine.play()
         engine.setRate(rate)
+        sleepState.playbackResumed(now: .now)
         startTicking()
         updateNowPlaying()
     }
@@ -223,6 +237,8 @@ public final class PlaybackController: PlaybackIntentHandling {
     public func pause() {
         engine.pause()
         pausedAt = .now
+        // A sleep timer measures listening: it holds while the book is paused.
+        sleepState.playbackPaused(now: .now)
         stopTicking()
         updateNowPlaying()
         Task { await syncProgress(force: true) }
@@ -284,6 +300,25 @@ public final class PlaybackController: PlaybackIntentHandling {
         setTimeDisplay(timeDisplay == .book ? .chapter : .book)
     }
 
+    /// Takes effect immediately on whatever is playing — the point of an
+    /// equalizer is hearing the change while you make it.
+    public func setEqualizer(_ newValue: EqualizerSettings) {
+        equalizer = newValue
+        settings.equalizer = newValue
+        engine.setEqualizer(newValue)
+    }
+
+    public func setSound(_ newValue: SoundEnhancements) {
+        sound = newValue
+        settings.sound = newValue
+        engine.setSoundEnhancements(newValue)
+    }
+
+    public func setSmartRewind(enabled: Bool) {
+        smartRewind.isEnabled = enabled
+        settings.smartRewind = smartRewind
+    }
+
     public func setSkipInterval(_ interval: SkipInterval) {
         skipInterval = interval
         settings.skipInterval = interval
@@ -293,42 +328,37 @@ public final class PlaybackController: PlaybackIntentHandling {
     // MARK: - Sleep timer
 
     public func setSleepTimer(_ mode: SleepTimerMode) {
-        sleepMode = mode
-        switch mode {
-        case .off:
-            sleepEndsAt = nil
+        sleepState.start(
+            mode,
+            now: .now,
+            isPlaying: isPlaying,
+            chapterEnd: chapters.endOfChapter(at: position)
+        )
+        if mode == .off {
             sleepRemaining = nil
             engine.setVolume(1)
-        case .duration(let length):
-            sleepEndsAt = Date.now.addingTimeInterval(length)
-        case .endOfChapter:
-            sleepEndsAt = nil
         }
         updateSleepTimer()
     }
 
     /// Shake to extend — the one gesture you can do half asleep.
     public func extendSleepTimer() {
-        let extended = sleepCalculator.extended(mode: sleepMode, endsAt: sleepEndsAt, now: .now)
-        sleepMode = extended.mode
-        sleepEndsAt = extended.endsAt
+        sleepState.extend(by: sleepCalculator.extendBy, now: .now, isPlaying: isPlaying)
         engine.setVolume(1)
         updateSleepTimer()
         Haptics.selection()
     }
 
     private func updateSleepTimer() {
-        sleepRemaining = sleepCalculator.remaining(
-            mode: sleepMode,
-            endsAt: sleepEndsAt,
-            now: .now,
-            position: position,
-            chapterEnd: chapters.endOfChapter(at: position),
-            rate: rate
-        )
+        guard sleepState.isActive else {
+            sleepRemaining = nil
+            return
+        }
+        sleepState.follow(position: position, chapterEnd: chapters.endOfChapter(at: position))
+        sleepRemaining = sleepState.remaining(now: .now, position: position, rate: rate)
         engine.setVolume(sleepCalculator.volumeMultiplier(remaining: sleepRemaining))
 
-        if sleepCalculator.hasExpired(remaining: sleepRemaining), isPlaying {
+        if isPlaying, sleepState.hasExpired(now: .now, position: position, rate: rate) {
             pause()
             setSleepTimer(.off)
             engine.setVolume(1)
@@ -377,6 +407,38 @@ public final class PlaybackController: PlaybackIntentHandling {
         } catch {
             return false
         }
+    }
+
+    /// Changes a bookmark's note. Audiobookshelf identifies a bookmark by its
+    /// book and whole-second time, and keeps no separate note field: the title
+    /// *is* the note.
+    @discardableResult
+    public func renameBookmark(_ bookmark: ABSBookmark, to title: String) async -> Bool {
+        guard let client = clientProvider(), let itemID else { return false }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The server rejects an empty title, so keep the old one.
+        guard !trimmed.isEmpty, trimmed != bookmark.title else { return false }
+        do {
+            let updated = try await client.updateBookmark(itemID: itemID, time: bookmark.time, title: trimmed)
+            if let index = bookmarks.firstIndex(where: { $0.time == bookmark.time }) {
+                bookmarks[index] = updated
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Whether a clip can be cut: only a downloaded book has files to cut.
+    public var canExportClip: Bool { !localTracks.isEmpty }
+
+    /// Cuts a short clip starting at the bookmark and returns the file.
+    public func exportClip(at time: TimeInterval) async throws -> URL {
+        let segments = AudioClip.segments(in: localTracks, from: time)
+        return try await AudioClip.export(
+            segments: segments,
+            fileName: BookmarkSharing.clipFileName(bookTitle: title, time: time)
+        )
     }
 
     public func deleteBookmark(_ bookmark: ABSBookmark) async {
@@ -628,6 +690,41 @@ public struct PlaybackSettingsStore: @unchecked Sendable {
         }
         nonmutating set {
             defaults.set(newValue.rawValue, forKey: "firelight.liveActivity")
+        }
+    }
+
+    /// The equalizer curve.
+    ///
+    /// Stored as JSON rather than as a column per band: a curve is one
+    /// setting, and five separate defaults keys could be read back half
+    /// written. A value that cannot be decoded falls back to the default
+    /// rather than throwing, because nobody should lose a book to a bad
+    /// preference.
+    public var equalizer: EqualizerSettings {
+        get {
+            guard let data = defaults.data(forKey: "firelight.equalizer"),
+                  let decoded = try? JSONDecoder().decode(EqualizerSettings.self, from: data)
+            else { return .default }
+            return decoded
+        }
+        nonmutating set {
+            guard let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: "firelight.equalizer")
+        }
+    }
+
+    /// Volume levelling and silence skipping. JSON for the same reason as the
+    /// equalizer, and the same fallback for an unreadable value.
+    public var sound: SoundEnhancements {
+        get {
+            guard let data = defaults.data(forKey: "firelight.sound"),
+                  let decoded = try? JSONDecoder().decode(SoundEnhancements.self, from: data)
+            else { return .default }
+            return decoded
+        }
+        nonmutating set {
+            guard let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: "firelight.sound")
         }
     }
 

@@ -1,10 +1,12 @@
 import ABSKit
 import DemoKit
 import DesignSystem
+import LocalKit
 import Nuke
 import Observation
 import Persistence
 import PlaybackKit
+import ReaderKit
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -44,6 +46,17 @@ public final class AppEnvironment {
     public let tipJar = TipJar()
     /// Podcast shows, episodes and the Up Next queue.
     public let podcasts: PodcastController
+    /// Playlists and collections.
+    public let lists: ListsController
+    /// Daily and yearly listening goals.
+    public let goals: GoalsController
+    /// Books and audiobooks the listener put on this device by hand.
+    public let deviceLibrary: LocalLibrary
+    /// Set when a file was opened in Firelight and the listener has not yet
+    /// said where it should go. `RootView` asks.
+    public var pendingImport: [URL] = []
+    /// The result of the last import, for a one-time message.
+    public var importMessage: String?
     /// Colours taken from the current cover, already contrast-checked.
     public private(set) var coverPalette: CoverPalette = .fallback
     /// Kids mode: a simplified library, locked behind the device passcode.
@@ -66,7 +79,7 @@ public final class AppEnvironment {
         // Before the cover provider is built: its loader reads this when it
         // is constructed, so setting it afterwards is too late and a demo
         // shelf draws placeholders.
-        CoverImageProvider.extraProtocolClasses = [DemoURLProtocol.self]
+        CoverImageProvider.extraProtocolClasses = [DemoURLProtocol.self, DeviceLibraryURLProtocol.self]
 
         self.persistence = persistence
         self.persistenceFailureDetail = persistenceFailureDetail
@@ -98,8 +111,20 @@ public final class AppEnvironment {
             client: { session.client() },
             serverID: { session.activeServer?.id }
         )
+        self.goals = GoalsController(sync: self.sync)
+        // In Application Support and *not* excluded from backup: unlike a
+        // download, which the server can supply again, these files may be the
+        // only copy the listener has.
+        let supportDirectory = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        self.deviceLibrary = LocalLibrary(
+            directory: supportDirectory.appendingPathComponent("Firelight/Device Library", isDirectory: true)
+        )
+        DeviceLibraryRegistry.register(self.deviceLibrary)
         self.downloads = DownloadsController(session: session, persistence: persistence)
         self.followAlong = FollowAlongController()
+        self.lists = ListsController(client: { session.client() })
         self.podcasts = PodcastController(session: session, persistence: persistence)
 
         let sync = self.sync
@@ -141,6 +166,7 @@ public final class AppEnvironment {
             guard let self else { return }
             await library.refresh()
             await downloads.reload()
+            await lists.reload()
         }
     }
 
@@ -151,6 +177,7 @@ public final class AppEnvironment {
         let sync = self.sync
         let player = self.player
 
+        let goals = self.goals
         player.onRecordPosition = { itemID, episodeID, currentTime, duration, listened in
             Task {
                 await sync.record(
@@ -160,6 +187,8 @@ public final class AppEnvironment {
                     duration: duration,
                     listenedSinceLast: listened
                 )
+                // Throttled inside, so this is cheap to call on every write.
+                await goals.refresh()
             }
         }
         player.onSessionBegan = { sync.beginSession() }
@@ -173,11 +202,18 @@ public final class AppEnvironment {
     /// asking the server.
     private func wirePlaybackToDownloads() {
         let downloads = self.downloads
+        let deviceLibrary = self.deviceLibrary
         let sync = self.sync
         player.localTracksProvider = { itemID, episodeID in
             // A demo book is presented as already downloaded: AVPlayer does
             // not load through URLProtocol, so the bundle is how its audio
             // reaches the player. Real items fall straight through.
+            let onDevice = deviceLibrary.audioTracks(forItemID: itemID)
+            if !onDevice.isEmpty {
+                return onDevice.map {
+                    AudioEngine.ResolvedTrack(url: $0.url, offset: $0.offset, duration: $0.duration)
+                }
+            }
             let demo = DemoMode.localTracks(forItemID: itemID)
             if !demo.isEmpty {
                 return demo.map {
@@ -189,6 +225,110 @@ public final class AppEnvironment {
         player.offlinePositionProvider = { itemID in
             await sync.latestPosition(itemID: itemID)?.currentTime
         }
+    }
+
+    // MARK: - Files on this device
+
+    /// Puts files in the on-device library, from a picker or from "Open in".
+    ///
+    /// The files may live somewhere the app only has temporary, scoped access
+    /// to, so each is opened for the length of the copy and no longer.
+    @discardableResult
+    public func importFiles(_ urls: [URL]) async -> LocalImporter.Outcome {
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+        defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+
+        let importer = LocalImporter(library: deviceLibrary) { url in
+            guard let read = await EbookMetadataReader.read(fileURL: url) else { return nil }
+            return LocalImporter.EbookMetadata(
+                title: read.title, author: read.author, summary: read.summary, cover: read.cover
+            )
+        }
+        let outcome = await importer.importFiles(urls)
+        importMessage = Self.describe(outcome)
+        if session.isShowingDeviceLibrary { await library.refresh() }
+        return outcome
+    }
+
+    /// What to tell the listener about an import, in a sentence or two.
+    static func describe(_ outcome: LocalImporter.Outcome) -> String {
+        var parts: [String] = []
+        if outcome.added.count == 1, let title = outcome.added.first?.title {
+            parts.append(L("Added \(title) to this device."))
+        } else if !outcome.added.isEmpty {
+            parts.append(L("Added \(outcome.added.count) books to this device."))
+        }
+        if !outcome.skipped.isEmpty {
+            parts.append(L("\(outcome.skipped.count) already here."))
+        }
+        if !outcome.failed.isEmpty {
+            parts.append(L("\(outcome.failed.count) couldn't be added."))
+        }
+        return parts.isEmpty ? L("Nothing was added.") : parts.joined(separator: " ")
+    }
+
+    /// Takes files that were opened in Firelight. If the device library is
+    /// what is showing they are added at once; otherwise the listener is asked
+    /// first, because switching away from their server is not a thing to do
+    /// to someone unannounced.
+    public func receive(_ urls: [URL]) async {
+        let supported = urls.filter { LocalImporter.kind(of: $0) != nil }
+        guard !supported.isEmpty else {
+            importMessage = L("Firelight can't open that kind of file.")
+            return
+        }
+        if session.isShowingDeviceLibrary {
+            await importFiles(supported)
+        } else {
+            pendingImport = supported
+        }
+    }
+
+    /// Adds the held files and switches to the device library.
+    public func confirmPendingImport() async {
+        let urls = pendingImport
+        pendingImport = []
+        guard !urls.isEmpty else { return }
+        _ = try? await session.startDeviceLibrary()
+        await importFiles(urls)
+        await library.refresh()
+    }
+
+    public func cancelPendingImport() { pendingImport = [] }
+
+    /// The audio of a book as files on disk, wherever they came from: the
+    /// device library, the sample library, or a download. Empty when the book
+    /// has not been downloaded.
+    public func localAudioFiles(forItemID itemID: String) async -> [URL] {
+        let onDevice = deviceLibrary.audioTracks(forItemID: itemID)
+        if !onDevice.isEmpty { return onDevice.map(\.url) }
+        let demo = DemoMode.localTracks(forItemID: itemID)
+        if !demo.isEmpty { return demo.map(\.url) }
+        return await downloads.localTracks(forItemID: itemID, episodeID: nil).map(\.url)
+    }
+
+    public enum SendError: Error { case noEbook, notConnected }
+
+    /// The ebook as a file, fetched if it is not already here. The same file
+    /// the export screen and the reader use, so a book sent after being read
+    /// is not downloaded twice.
+    public func ebookFile(for item: LibraryItemSummary) async throws -> URL {
+        if let local = deviceLibrary.ebookURL(itemID: item.id) { return local }
+        guard let format = item.ebookFormat.flatMap(EbookFormatDetector.format(forFileExtension:)) else {
+            throw SendError.noEbook
+        }
+        guard let client = session.client() else { throw SendError.notConnected }
+        let destination = try ReaderController.cacheURL(itemID: item.id, format: format)
+        if FileManager.default.fileExists(atPath: destination.path(percentEncoded: false)) {
+            return destination
+        }
+        return try await client.downloadEbook(itemID: item.id, to: destination)
+    }
+
+    /// Removes a book and its files from this device.
+    public func removeFromDevice(itemID: String) async {
+        try? deviceLibrary.remove(id: itemID)
+        await library.refresh()
     }
 
     /// Builds the diagnostics report from what the app currently knows.
@@ -222,6 +362,7 @@ public final class AppEnvironment {
     public func syncProgress() async {
         await sync.drain()
         await sync.refreshStreak()
+        await goals.refresh(force: true)
         guard let client = session.client() else { return }
         if let progress = try? await client.myProgress() {
             await sync.reconcile(withServerProgress: progress)
@@ -373,6 +514,7 @@ public final class AppEnvironment {
         await refreshCoverCredentials()
         await syncProgress()
         await downloads.reload()
+        await lists.reload()
         await library.refresh()
         await downloads.applySmartRules(candidates: await library.items())
         await startLiveSync()

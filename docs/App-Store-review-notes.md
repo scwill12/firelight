@@ -35,7 +35,7 @@ service. The app talks only to the server address a user types in.
 
 IN-APP PURCHASES
 
-Settings > Support Firelight. The four items are tips. Firelight is free,
+Settings, the first section at the top, headed Support Firelight (gear icon, top left of Home). The four items are tips. Firelight is free,
 every feature is included for everyone, and a tip unlocks nothing and changes
 nothing in the app.
 

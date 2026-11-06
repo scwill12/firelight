@@ -22,6 +22,10 @@ struct ChapterScrubber: View {
     let onScrub: (TimeInterval) -> Void
     /// Tapping the clock swaps chapter time for book time.
     let onToggleScope: () -> Void
+    /// The clock the bar is *not* showing, in a quieter line underneath.
+    /// Having both on screen is what makes the toggle a preference rather
+    /// than the only way to find out how much of the book is left.
+    var counterpoint: String?
 
     @State private var dragPosition: TimeInterval?
     @State private var lastHapticChapter: Int?
@@ -80,10 +84,20 @@ struct ChapterScrubber: View {
             }
             .buttonStyle(.plain)
             .accessibilityHidden(true)
+
+            if let counterpoint {
+                Text(verbatim: counterpoint)
+                    .font(Typography.caption)
+                    .foregroundStyle(accent.opacity(0.6))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .accessibilityHidden(true)
+            }
         }
         .accessibilityElement()
         .accessibilityLabel(showsChapterMarks ? L("Position in book") : L("Position in chapter"))
-        .accessibilityValue(PlaybackController.timecode(elapsed))
+        .accessibilityValue(counterpoint.map { "\(PlaybackController.timecode(elapsed)), \($0)" }
+            ?? PlaybackController.timecode(elapsed))
         .accessibilityAction(named: Text(L("Switch between chapter and book time")), onToggleScope)
         .accessibilityAdjustableAction { direction in
             let step: TimeInterval = 30

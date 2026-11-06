@@ -146,10 +146,12 @@ public enum DemoCatalogue {
         "numFiles":\(max(book.tracks.count, 1)),"size":0,\
         "media":{"id":"\(book.id)-media","coverPath":"/demo/\(book.cover).png",\
         "duration":\(duration),"numTracks":\(book.tracks.count),\
+        "ebookFormat":"\(book.file?.ext ?? "")",\
         "metadata":{"title":"\(escaped(book.title))","titleIgnorePrefix":"\(escaped(book.title))",\
         "subtitle":"","authorName":"\(escaped(book.author))",\
         "narratorName":"\(escaped(book.narrator ?? ""))","seriesName":"",\
         "publishedYear":"\(book.year)",\
+        "publishedDate":"",\
         "description":"\(escaped(book.blurb))",\
         "genres":["Classics"],"explicit":false,"language":"English"},\
         "chapters":[\(chapters)],"audioFiles":[\(audioFiles)],\

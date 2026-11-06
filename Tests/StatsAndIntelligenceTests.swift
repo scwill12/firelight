@@ -93,18 +93,43 @@ struct ListeningStatsTests {
         #expect(stats.averageSecondsPerActiveDay == 0)
     }
 
-    @Test("Year in Books is a December thing")
-    func yearInBooksAvailability() {
+    @Test("December is when the recap is brought up unasked")
+    func yearInBooksNudge() {
         var components = DateComponents()
         components.year = 2026
         components.day = 15
         let calendar = self.calendar
 
         components.month = 12
-        #expect(YearInBooks.isAvailable(on: calendar.date(from: components)!, calendar: calendar))
+        #expect(YearInBooks.isPrompted(on: calendar.date(from: components)!, calendar: calendar))
 
         components.month = 3
-        #expect(!YearInBooks.isAvailable(on: calendar.date(from: components)!, calendar: calendar))
+        #expect(!YearInBooks.isPrompted(on: calendar.date(from: components)!, calendar: calendar))
+    }
+
+    @Test("Every year since the first one listened to can be looked at")
+    func selectableYears() {
+        let calendar = self.calendar
+        let first = calendar.date(from: DateComponents(year: 2023, month: 4, day: 2))!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 9))!
+
+        #expect(YearInBooks.selectableYears(firstListening: first, on: now, calendar: calendar)
+            == [2026, 2025, 2024, 2023])
+    }
+
+    @Test("A listener with no history still gets this year")
+    func selectableYearsWithNoHistory() {
+        let calendar = self.calendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 9))!
+        #expect(YearInBooks.selectableYears(firstListening: nil, on: now, calendar: calendar) == [2026])
+    }
+
+    @Test("A first listen this year does not produce a one-item range twice over")
+    func selectableYearsWithinOneYear() {
+        let calendar = self.calendar
+        let first = calendar.date(from: DateComponents(year: 2026, month: 1, day: 2))!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 9))!
+        #expect(YearInBooks.selectableYears(firstListening: first, on: now, calendar: calendar) == [2026])
     }
 }
 

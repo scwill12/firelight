@@ -24,6 +24,7 @@ public struct RootView: View {
             }
         }
         .environment(\.coverImageProvider, environment.coverProvider)
+        .firelightPage()
         .tint(Palette.accent)
         // Third open, once the library has had a moment to draw. The decision
         // and the counting live in `ReviewPromptStore`; all this does is pick
@@ -35,6 +36,33 @@ public struct RootView: View {
             guard !Task.isCancelled else { return }
             requestReview()
             environment.shouldAskForReview = false
+        }
+        // A file opened in Firelight — over AirDrop, from Messages or Files.
+        .onOpenURL { url in
+            Task { await environment.receive([url]) }
+        }
+        .alert(
+            L("Add to this device?"),
+            isPresented: Binding(
+                get: { !environment.pendingImport.isEmpty },
+                set: { if !$0 { environment.cancelPendingImport() } }
+            )
+        ) {
+            Button(L("Add and open")) { Task { await environment.confirmPendingImport() } }
+            Button(L("Cancel"), role: .cancel) { environment.cancelPendingImport() }
+        } message: {
+            Text(L("Firelight will keep a copy in a library of files on this device. Your server is not changed, and you can switch back to it at any time."))
+        }
+        .alert(
+            L("Files"),
+            isPresented: Binding(
+                get: { environment.importMessage != nil },
+                set: { if !$0 { environment.importMessage = nil } }
+            )
+        ) {
+            Button(L("OK"), role: .cancel) {}
+        } message: {
+            Text(verbatim: environment.importMessage ?? "")
         }
         .onContinueUserActivity(HandoffActivity.itemType) { activity in
             guard let payload = HandoffActivity.payload(from: activity.userInfo) else { return }
@@ -49,6 +77,8 @@ public struct RootView: View {
         )) { target in
             NavigationStack {
                 ItemDetailView(itemID: target.itemID)
+                    .navigationDestination(for: FacetSelection.self) { FacetItemsView(selection: $0) }
+                    .navigationDestination(for: String.self) { ItemDetailView(itemID: $0) }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button(L("Done")) { handoffItemID = nil }

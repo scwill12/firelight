@@ -143,7 +143,7 @@ struct PositionHistoryView: View {
         .task {
             // A wider window than the conflict prompt needs: sessions are only
             // meaningful across weeks.
-            entries = await environment.sync.history(itemID: itemID, limit: 500)
+            entries = await environment.sync.history(itemID: itemID, limit: 5000)
             sessions = ListeningSessionBuilder().sessions(from: entries)
             isLoading = false
         }

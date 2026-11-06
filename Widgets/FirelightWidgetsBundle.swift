@@ -6,6 +6,7 @@ struct FirelightWidgetsBundle: WidgetBundle {
     var body: some Widget {
         ContinueListeningWidget()
         StreakWidget()
+        GoalWidget()
         PlaybackLiveActivity()
     }
 }

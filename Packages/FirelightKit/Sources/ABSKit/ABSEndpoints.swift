@@ -157,6 +157,11 @@ public enum ABSEndpoint {
         return HTTPRequest(path: "/api/libraries/\(libraryID)/items", query: query)
     }
 
+    /// Every author in a library, with their picture's path if they have one.
+    public static func libraryAuthors(libraryID: String) -> HTTPRequest {
+        HTTPRequest(path: "/api/libraries/\(libraryID)/authors")
+    }
+
     public static func librarySeries(libraryID: String, limit: Int = 100, page: Int = 0) -> HTTPRequest {
         HTTPRequest(
             path: "/api/libraries/\(libraryID)/series",
@@ -504,6 +509,11 @@ public enum ABSEndpoint {
 
     public static func bookmarks(itemID: String) -> HTTPRequest {
         HTTPRequest(path: "/api/me/bookmarks/\(itemID)")
+    }
+
+    /// Every bookmark the user has, across all books.
+    public static func allBookmarks() -> HTTPRequest {
+        HTTPRequest(path: "/api/me/bookmarks")
     }
 
     /// Downloads an ebook file. `fileID` is optional: without it ABS serves

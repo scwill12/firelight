@@ -176,3 +176,85 @@ public struct ListeningStreak: Sendable {
         return longest
     }
 }
+
+/// Goal progress as the widgets see it: a few numbers, written by the app.
+///
+/// A widget cannot open the database, so it reads this. `day` says which day
+/// `todaySeconds` belongs to, and `projected(to:)` is how a widget drawn the
+/// next morning avoids showing yesterday's finished ring as today's.
+public struct GoalSnapshot: Sendable, Hashable, Codable {
+    public let day: Date
+    public let todaySeconds: TimeInterval
+    /// Zero when the daily goal is off.
+    public let dailyTargetSeconds: TimeInterval
+    public let dailyGoalStreak: Int
+    public let booksFinished: Int
+    /// Zero when the yearly goal is off.
+    public let yearlyTarget: Int
+    public let year: Int
+
+    public init(
+        day: Date, todaySeconds: TimeInterval, dailyTargetSeconds: TimeInterval,
+        dailyGoalStreak: Int, booksFinished: Int, yearlyTarget: Int, year: Int
+    ) {
+        self.day = day
+        self.todaySeconds = todaySeconds
+        self.dailyTargetSeconds = dailyTargetSeconds
+        self.dailyGoalStreak = dailyGoalStreak
+        self.booksFinished = booksFinished
+        self.yearlyTarget = yearlyTarget
+        self.year = year
+    }
+
+    public var hasDailyGoal: Bool { dailyTargetSeconds > 0 }
+    public var hasYearlyGoal: Bool { yearlyTarget > 0 }
+
+    /// The same numbers as they stand at `now`. A new day starts at zero, a
+    /// streak that skipped a whole day is over, and a new year restarts the
+    /// book count.
+    public func projected(to now: Date, calendar: Calendar = .current) -> GoalSnapshot {
+        let today = calendar.startOfDay(for: now)
+        let sameDay = calendar.isDate(day, inSameDayAs: today)
+        let dayGap = calendar.dateComponents([.day], from: day, to: today).day ?? 0
+
+        return GoalSnapshot(
+            day: today,
+            todaySeconds: sameDay ? todaySeconds : 0,
+            dailyTargetSeconds: dailyTargetSeconds,
+            // A streak survives one day of grace: yesterday's goal stands
+            // until today has been given a chance.
+            dailyGoalStreak: dayGap <= 1 ? dailyGoalStreak : 0,
+            booksFinished: calendar.component(.year, from: now) == year ? booksFinished : 0,
+            yearlyTarget: yearlyTarget,
+            year: calendar.component(.year, from: now)
+        )
+    }
+
+    public var dailyFraction: Double {
+        guard dailyTargetSeconds > 0 else { return 0 }
+        return min(max(todaySeconds / dailyTargetSeconds, 0), 1)
+    }
+
+    public var yearlyFraction: Double {
+        guard yearlyTarget > 0 else { return 0 }
+        return min(max(Double(booksFinished) / Double(yearlyTarget), 0), 1)
+    }
+}
+
+public extension SharedState {
+    private static var goalKey: String { "firelight.shared.goals" }
+
+    static var goalSnapshot: GoalSnapshot? {
+        get {
+            guard let data = AppGroup.defaults?.data(forKey: goalKey) else { return nil }
+            return try? JSONDecoder().decode(GoalSnapshot.self, from: data)
+        }
+        set {
+            guard let newValue, let data = try? JSONEncoder().encode(newValue) else {
+                AppGroup.defaults?.removeObject(forKey: goalKey)
+                return
+            }
+            AppGroup.defaults?.set(data, forKey: goalKey)
+        }
+    }
+}

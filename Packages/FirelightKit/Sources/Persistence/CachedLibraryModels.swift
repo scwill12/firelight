@@ -64,7 +64,18 @@ public final class CachedItem {
     /// the type checker, and five separate fetches would be slower anyway. One
     /// denormalised field makes search a single comparison.
     public var searchText: String
+    /// `EditionMatching.key` — the same for an audiobook and its ebook, which
+    /// the server holds as two items. Defaulted so an existing store opens
+    /// with an empty value and `LibraryStore.companions` fills it in.
+    public var editionKey: String = ""
     public var publishedYear: String?
+    /// When the book came out, as opposed to when it reached the server.
+    /// Parsed from ABS's free-text `publishedDate` by `PublicationDate`, and
+    /// stored rather than re-derived so a list can sort on it.
+    public var releasedAt: Date?
+    /// `day`, `month` or `year` — how much of `releasedAt` the server knew.
+    /// Without it a book dated to the year alone reads as 1 January.
+    public var releasePrecisionRaw: String?
     public var summary: String?
 
     /// Seconds.
@@ -104,6 +115,8 @@ public final class CachedItem {
         seriesSequence: Double? = nil,
         genresText: String = "",
         publishedYear: String? = nil,
+        releasedAt: Date? = nil,
+        releasePrecisionRaw: String? = nil,
         summary: String? = nil,
         duration: Double = 0,
         sizeBytes: Int64 = 0,
@@ -136,7 +149,10 @@ public final class CachedItem {
             seriesName: seriesName,
             genresText: genresText
         )
+        self.editionKey = EditionMatching.key(title: title, author: author)
         self.publishedYear = publishedYear
+        self.releasedAt = releasedAt
+        self.releasePrecisionRaw = releasePrecisionRaw
         self.summary = summary
         self.duration = duration
         self.sizeBytes = sizeBytes

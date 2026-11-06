@@ -138,6 +138,9 @@ public struct ReadingEdition: Sendable, Hashable, Codable {
         return (startProgress, endProgress)
     }
 
+    /// The calibrated stretch of audio, for the reader to line up against.
+    public var audioWindow: (start: Double, end: Double) { window }
+
     var usableStart: Double { window.start }
     var usableEnd: Double { window.end }
 }

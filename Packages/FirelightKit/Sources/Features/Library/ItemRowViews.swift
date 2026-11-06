@@ -28,6 +28,21 @@ enum Format {
         return leadingDigits.count >= 4 ? String(leadingDigits.prefix(4)) : trimmed
     }
 
+    /// A publication date printed to the precision the server actually knew.
+    ///
+    /// Parsed in UTC by `PublicationDate`, so it has to be *formatted* in UTC
+    /// too: a date stored as midnight UTC renders as the day before anywhere
+    /// west of Greenwich, which would put a book out a day early in London
+    /// and a day early again in New York.
+    static func releaseDate(_ date: Date, precision: PublicationDate.Precision) -> String {
+        let style = Date.FormatStyle(timeZone: .gmt)
+        return switch precision {
+        case .day: date.formatted(style.day().month(.abbreviated).year())
+        case .month: date.formatted(style.month(.wide).year())
+        case .year: date.formatted(style.year())
+        }
+    }
+
     /// Spoken form, so VoiceOver says "twelve hours forty minutes".
     static func spokenDuration(_ seconds: TimeInterval) -> String {
         guard seconds > 0 else { return "" }
@@ -41,12 +56,18 @@ enum Format {
 /// A cover with its title underneath, as it appears on a shelf.
 struct CoverCard: View {
     let item: LibraryItemSummary
-    var width: CGFloat = 132
+    /// A fixed width is what a horizontal shelf wants. `nil` fills whatever
+    /// column it is handed, which is what a grid wants — a fixed width inside
+    /// an adaptive column leaves the card narrower than its slot and the
+    /// gutters uneven, which is what made the grid look loose.
+    var width: CGFloat? = 132
+    /// Shelves have a heading that already says the series. A grid does not,
+    /// so the card carries it.
+    var showsSeries = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
-            CoverImage(itemID: item.id, title: item.title)
-                .frame(width: width, height: CoverArt.height(forWidth: width))
+            cover
                 .overlay(alignment: .bottom) {
                     if item.progressFraction > 0.001 && !item.isFinished {
                         ProgressView(value: item.progressFraction)
@@ -63,12 +84,23 @@ struct CoverCard: View {
                             .padding(Spacing.xs)
                     }
                 }
+                .overlay(alignment: .topLeading) {
+                    ProgressBadge(item: item)
+                        .padding(Spacing.xs)
+                }
 
-            Text(verbatim: item.title)
-                .font(Typography.itemSubtitle)
+            Text(verbatim: item.displayTitle)
+                .font(Typography.cardTitle)
                 .foregroundStyle(Palette.primaryText)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
+
+            if showsSeries, let series = seriesText {
+                Text(verbatim: series)
+                    .font(Typography.caption)
+                    .foregroundStyle(Palette.secondaryText)
+                    .lineLimit(1)
+            }
 
             if let author = item.author {
                 Text(verbatim: author)
@@ -78,9 +110,31 @@ struct CoverCard: View {
             }
         }
         .frame(width: width, alignment: .leading)
+        .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder
+    private var cover: some View {
+        let art = CoverImage(itemID: item.id, title: item.title)
+        if let width {
+            art.frame(width: width, height: CoverArt.height(forWidth: width))
+        } else {
+            // Fills the column, keeping the one ratio every cover is cropped
+            // to. `CoverImage` lays out inside a `Color.clear`, so it takes
+            // the size it is proposed rather than the one the artwork wants.
+            art.aspectRatio(1 / CoverArt.aspectRatio, contentMode: .fit)
+        }
+    }
+
+    /// "Mageborn, Book 3". The sequence is worth more than the series name on
+    /// its own: knowing a book is third is what tells you whether to start it.
+    private var seriesText: String? {
+        guard let base = item.seriesBaseName ?? item.seriesName else { return nil }
+        guard let sequence = item.seriesSequence else { return base }
+        return L("\(base), Book \(FacetItemsView.sequenceText(sequence))")
     }
 
     private var accessibilityLabel: String {
@@ -95,9 +149,41 @@ struct CoverCard: View {
     }
 }
 
+/// "49%" on the cover of a book that is under way, so how far through you are
+/// is visible without opening it.
+///
+/// Whole percent, rounded down: a book at 99.6% is not finished, and a badge
+/// that says 100% over a Finish-less cover would be a small lie. Hidden when
+/// the book is finished (the tick says so) or not started.
+struct ProgressBadge: View {
+    let item: LibraryItemSummary
+
+    /// The text, or `nil` when there is nothing to say.
+    static func percent(fraction: Double, isFinished: Bool) -> Int? {
+        guard !isFinished, fraction > 0.001 else { return nil }
+        return min(99, max(1, Int(fraction * 100)))
+    }
+
+    var body: some View {
+        if let percent = Self.percent(fraction: item.progressFraction, isFinished: item.isFinished) {
+            Text(verbatim: "\(percent)%")
+                .font(Typography.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, Spacing.s)
+                .padding(.vertical, Spacing.hair + 1)
+                .background(.black.opacity(0.6), in: Capsule())
+                .accessibilityHidden(true)  // the card's own label already says it
+        }
+    }
+}
+
 /// A row in a list view.
 struct ItemRow: View {
     let item: LibraryItemSummary
+    /// A short note for the trailing edge — a release date, say. Progress and
+    /// the finished tick are more important and win the space when present.
+    var trailingText: String?
 
     /// The artwork grows with the text. A fixed cover beside Dynamic Type
     /// text is what made these rows look broken at the larger sizes: a
@@ -110,7 +196,7 @@ struct ItemRow: View {
                 .frame(width: coverWidth, height: CoverArt.height(forWidth: coverWidth))
 
             VStack(alignment: .leading, spacing: Spacing.hair) {
-                Text(verbatim: item.title)
+                Text(verbatim: item.displayTitle)
                     .font(Typography.itemTitle)
                     .foregroundStyle(Palette.primaryText)
                     .lineLimit(3)
@@ -141,6 +227,10 @@ struct ItemRow: View {
                 Text(verbatim: "\(Int(item.progressFraction * 100))%")
                     .font(Typography.caption)
                     .foregroundStyle(Palette.accent)
+            } else if let trailingText {
+                Text(verbatim: trailingText)
+                    .font(Typography.caption)
+                    .foregroundStyle(Palette.secondaryText)
             }
         }
         .padding(.vertical, Spacing.xs)
@@ -152,12 +242,20 @@ struct ItemRow: View {
 struct ShelfRow: View {
     let title: String
     let items: [LibraryItemSummary]
+    /// A shelf is capped, so anything with more behind it than it can show
+    /// offers a way through to the rest. Shelves that are already the whole
+    /// story leave this `nil` and keep a plain heading.
+    ///
+    /// A *value*, not a destination view. A screen pushed by
+    /// `NavigationLink(destination:)` does not resolve the stack's
+    /// `navigationDestination`, so every row on the screen behind this link
+    /// went dead — they highlighted on touch and stayed put, with nothing in
+    /// the console to say why.
+    var seeAll: WhatsNewRoute?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            Text(verbatim: title)
-                .font(Typography.sectionTitle)
-                .foregroundStyle(Palette.primaryText)
+            heading
                 .padding(.horizontal, Spacing.l)
 
             ScrollView(.horizontal) {
@@ -172,18 +270,48 @@ struct ShelfRow: View {
                 .padding(.horizontal, Spacing.l)
             }
             .scrollIndicators(.hidden)
+            .steadyHorizontalScroll()
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
     }
+
+    @ViewBuilder
+    private var heading: some View {
+        if let seeAll {
+            NavigationLink(value: seeAll) {
+                HStack(spacing: Spacing.xs) {
+                    Text(verbatim: title)
+                        .font(Typography.sectionTitle)
+                        .foregroundStyle(Palette.primaryText)
+                    Image(systemName: "chevron.right")
+                        .font(Typography.caption.weight(.semibold))
+                        .foregroundStyle(Palette.secondaryText)
+                    Spacer(minLength: 0)
+                }
+            }
+            .buttonStyle(.plain)
+        } else {
+            Text(verbatim: title)
+                .font(Typography.sectionTitle)
+                .foregroundStyle(Palette.primaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 }
 
 extension SmartShelfKind {
+    /// Whether tapping the heading goes through to the What's New screen.
+    var opensWhatsNew: Bool {
+        self == .newReleases || self == .recentlyAdded
+    }
+
     var title: String {
         switch self {
         case .recentlyPlayed: L("Recently played")
         case .nextInSeries: L("Next in series")
         case .unfinishedSeries: L("Unfinished series")
+        case .newReleases: L("New releases")
         case .recentlyAdded: L("Recently added")
         case .abandoned: L("Picked up, then put down")
         case .shortListens: L("Short listens")

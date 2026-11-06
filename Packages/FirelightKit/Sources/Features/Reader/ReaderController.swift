@@ -38,6 +38,29 @@ public final class ReaderController {
     public private(set) var currentLocatorJSON: String?
     public private(set) var chapterTitle: String?
 
+    /// Where a book opens. `resume` is the reader's own place; `progression`
+    /// is a place in the text, 0...1, such as where the audiobook has got to.
+    public enum Start: Sendable, Equatable {
+        case resume
+        case beginning
+        case progression(Double)
+    }
+
+    /// Where the EPUB should open, worked out once the book is. Without this
+    /// the reader always opened at the first page — the saved position was
+    /// being written faithfully and never read back.
+    public private(set) var initialLocator: Locator?
+    /// A request to turn to a place, for read-along and for "go to".
+    public private(set) var navigationRequest: NavigationRequest?
+    /// Whether the page is being kept in step with the audiobook.
+    public private(set) var followsAudio = false
+    /// True when following stopped because the reader went somewhere of their
+    /// own, so the screen can offer to pick it back up.
+    public private(set) var followPausedByReader = false
+    @ObservationIgnored private var lastAutomatic: Double?
+    @ObservationIgnored private var previousTick: Double?
+    @ObservationIgnored private var pendingPDFProgression: Double?
+
     public var settings: ReaderSettings {
         didSet { settings.save(to: .standard) }
     }
@@ -73,7 +96,9 @@ public final class ReaderController {
     ) {
         self.session = session
         self.sync = sync
-        self.highlightStore = persistence.map { HighlightStore(modelContainer: $0.container) }
+        // Highlights live in their own container: the user's writing, synced
+        // through iCloud, kept apart from the cache. See PersistenceController.
+        self.highlightStore = persistence.map { HighlightStore(modelContainer: $0.syncedContainer) }
         self.settings = ReaderSettings.load(from: .standard)
     }
 
@@ -81,8 +106,14 @@ public final class ReaderController {
 
     // MARK: - Opening
 
-    public func open(item: LibraryItemSummary) async {
+    public func open(item: LibraryItemSummary, start: Start = .resume) async {
         itemID = item.id
+        initialLocator = nil
+        navigationRequest = nil
+        followsAudio = false
+        followPausedByReader = false
+        lastAutomatic = nil
+        pendingPDFProgression = nil
         title = item.title
         author = item.author
         failure = nil
@@ -128,6 +159,7 @@ public final class ReaderController {
 
             estimatedWords = Self.estimateWords(for: item)
             await restorePosition(itemID: item.id)
+            await apply(start)
             await loadHighlights(itemID: item.id)
         } catch ConversionError.drmProtected {
             // The exact wording the spec asks for.
@@ -162,6 +194,105 @@ public final class ReaderController {
         case .locator(let json, let fraction):
             currentLocatorJSON = json.isEmpty ? nil : json
             progression = fraction
+        }
+    }
+
+    // MARK: - Starting somewhere, and reading along
+
+    /// Settles where the book opens.
+    private func apply(_ start: Start) async {
+        switch start {
+        case .beginning:
+            progression = 0
+            currentLocatorJSON = nil
+            currentPage = 1
+            initialLocator = nil
+        case .resume:
+            if let json = currentLocatorJSON, let locator = try? Locator(jsonString: json) {
+                initialLocator = locator
+            } else if progression > 0 {
+                initialLocator = await locator(forProgression: progression)
+            }
+        case .progression(let value):
+            let clamped = min(max(value, 0), 1)
+            progression = clamped
+            lastAutomatic = clamped
+            if let locator = await locator(forProgression: clamped) {
+                initialLocator = locator
+                currentLocatorJSON = Self.json(from: locator)
+            }
+            // A PDF does not know its length until its view has loaded it.
+            if case .pdf = content { pendingPDFProgression = clamped }
+        }
+    }
+
+    private func locator(forProgression value: Double) async -> Locator? {
+        guard case .epub(let publication) = content else { return nil }
+        return await Self.locate(PublicationHandle(publication: publication), progression: value)
+    }
+
+    /// `Publication` is not `Sendable`, and Readium's `locate` is an async
+    /// call that would carry it across an isolation boundary. Wrapping it for
+    /// the one call, which only reads, is what the compiler cannot see.
+    private struct PublicationHandle: @unchecked Sendable {
+        let publication: Publication
+    }
+
+    private nonisolated static func locate(_ handle: PublicationHandle, progression: Double) async -> Locator? {
+        await handle.publication.locate(progression: progression)
+    }
+
+    /// Called when a PDF learns how many pages it has.
+    public func pdfPageCountKnown() {
+        guard let value = pendingPDFProgression, pageCount > 0 else { return }
+        pendingPDFProgression = nil
+        currentPage = min(max(Int(value * Double(pageCount)) + 1, 1), pageCount)
+    }
+
+    /// Turns to a place in the text.
+    public func go(toProgression value: Double) async {
+        let clamped = min(max(value, 0), 1)
+        switch content {
+        case .epub:
+            guard let locator = await locator(forProgression: clamped) else { return }
+            lastAutomatic = clamped
+            navigationRequest = NavigationRequest(locator: locator)
+        case .pdf where pageCount > 0:
+            lastAutomatic = clamped
+            currentPage = min(max(Int(clamped * Double(pageCount)) + 1, 1), pageCount)
+        default:
+            break
+        }
+    }
+
+    public func startFollowing() {
+        followsAudio = true
+        followPausedByReader = false
+        lastAutomatic = progression
+        previousTick = nil
+    }
+
+    public func stopFollowing() {
+        followsAudio = false
+        followPausedByReader = false
+    }
+
+    /// One tick of reading along: where the audio says the text is.
+    public func followTick(audioProgress: Double, window: AudioTextSync.Window) async {
+        guard followsAudio else { return }
+        let target = AudioTextSync.textProgression(audioProgress: audioProgress, window: window)
+        let previous = previousTick
+        previousTick = progression
+        switch AudioTextSync.step(
+            target: target, current: progression, lastAutomatic: lastAutomatic, previous: previous
+        ) {
+        case .stay:
+            break
+        case .move(let place):
+            await go(toProgression: place)
+        case .pausedByReader:
+            followsAudio = false
+            followPausedByReader = true
         }
     }
 

@@ -154,7 +154,12 @@ struct SpeedSheet: View {
 struct BookmarksSheet: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
-    @State private var newNote = ""
+
+    @State private var editing: ABSBookmark?
+    @State private var editText = ""
+    @State private var shared: SharedItems?
+    @State private var cuttingTime: Double?
+    @State private var clipFailed = false
 
     private var player: PlaybackController { environment.player }
 
@@ -170,26 +175,7 @@ struct BookmarksSheet: View {
                 } else {
                     List {
                         ForEach(player.bookmarks.sorted { $0.time < $1.time }) { bookmark in
-                            Button {
-                                player.seek(to: bookmark.time)
-                                dismiss()
-                            } label: {
-                                LabeledContent {
-                                    Text(verbatim: PlaybackController.timecode(bookmark.time))
-                                        .font(Typography.timecode)
-                                        .foregroundStyle(Palette.secondaryText)
-                                } label: {
-                                    Text(verbatim: bookmark.title ?? L("Bookmark"))
-                                        .foregroundStyle(Palette.primaryText)
-                                }
-                            }
-                            .swipeActions {
-                                Button(role: .destructive) {
-                                    Task { await player.deleteBookmark(bookmark) }
-                                } label: {
-                                    Label(L("Delete"), systemImage: "trash")
-                                }
-                            }
+                            row(bookmark)
                         }
                     }
                 }
@@ -207,9 +193,101 @@ struct BookmarksSheet: View {
                 ToolbarItem(placement: .topBarTrailing) { Button(L("Done")) { dismiss() } }
             }
             .task { await player.loadBookmarks() }
+            .alert(L("Edit note"), isPresented: Binding(
+                get: { editing != nil },
+                set: { if !$0 { editing = nil } }
+            )) {
+                TextField(L("Note"), text: $editText)
+                Button(L("Save")) {
+                    guard let bookmark = editing else { return }
+                    Task { await player.renameBookmark(bookmark, to: editText) }
+                }
+                Button(L("Cancel"), role: .cancel) {}
+            }
+            .alert(L("Couldn't make the clip"), isPresented: $clipFailed) {
+                Button(L("OK"), role: .cancel) {}
+            } message: {
+                Text(L("The clip could not be cut from the downloaded files."))
+            }
+            .sheet(item: $shared) { ShareSheet(items: $0.items) }
         }
         .presentationDetents([.medium, .large])
     }
+
+    private func row(_ bookmark: ABSBookmark) -> some View {
+        Button {
+            player.seek(to: bookmark.time)
+            dismiss()
+        } label: {
+            LabeledContent {
+                if cuttingTime == bookmark.time {
+                    ProgressView()
+                } else {
+                    Text(verbatim: PlaybackController.timecode(bookmark.time))
+                        .font(Typography.timecode)
+                        .foregroundStyle(Palette.secondaryText)
+                }
+            } label: {
+                Text(verbatim: bookmark.title ?? L("Bookmark"))
+                    .foregroundStyle(Palette.primaryText)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                Task { await player.deleteBookmark(bookmark) }
+            } label: {
+                Label(L("Delete"), systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                beginEditing(bookmark)
+            } label: {
+                Label(L("Edit note"), systemImage: "pencil")
+            }
+            .tint(Palette.accent)
+        }
+        .contextMenu {
+            Button { beginEditing(bookmark) } label: {
+                Label(L("Edit note"), systemImage: "pencil")
+            }
+            Button {
+                shared = SharedItems(items: [BookmarkSharing.text(
+                    bookTitle: player.title, author: player.author, bookmark: bookmark
+                )])
+            } label: {
+                Label(L("Share note"), systemImage: "square.and.arrow.up")
+            }
+            if player.canExportClip {
+                Button { Task { await shareClip(bookmark) } } label: {
+                    Label(L("Share a 30-second clip"), systemImage: "waveform")
+                }
+            }
+        }
+    }
+
+    private func beginEditing(_ bookmark: ABSBookmark) {
+        editText = bookmark.title ?? ""
+        editing = bookmark
+    }
+
+    private func shareClip(_ bookmark: ABSBookmark) async {
+        cuttingTime = bookmark.time
+        defer { cuttingTime = nil }
+        do {
+            let url = try await player.exportClip(at: bookmark.time)
+            shared = SharedItems(items: [url])
+        } catch {
+            clipFailed = true
+        }
+    }
+}
+
+/// Something to hand to the share sheet. `Identifiable` so a sheet can be
+/// driven by it, and so two shares in a row are two presentations.
+struct SharedItems: Identifiable {
+    let id = UUID()
+    let items: [Any]
 }
 
 /// The chapter list.

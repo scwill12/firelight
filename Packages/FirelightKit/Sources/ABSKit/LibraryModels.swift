@@ -36,6 +36,9 @@ public struct ABSBookMetadata: Sendable, Hashable, Codable {
     public let seriesName: String?
     public let genres: [String]?
     public let publishedYear: String?
+    /// The full publication date when the server has one — free text, often
+    /// `2024-03-05` but not reliably. `PublicationDate` parses it.
+    public let publishedDate: String?
     public let publisher: String?
     public let description: String?
     public let isbn: String?

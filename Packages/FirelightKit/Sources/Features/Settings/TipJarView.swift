@@ -2,86 +2,69 @@ import DesignSystem
 import StoreKit
 import SwiftUI
 
-/// The tip jar.
+/// The tip jar, as the first section of Settings.
 ///
-/// It says plainly that tipping unlocks nothing, because a tip jar that reads
-/// like a paywall is a paywall.
-struct TipJarView: View {
+/// It sits in the open rather than behind a row, and says plainly that tipping
+/// unlocks nothing, because a tip jar that reads like a paywall is a paywall.
+struct TipJarSection: View {
     @Environment(AppEnvironment.self) private var environment
     @State private var isPurchasing: String?
 
     private var tipJar: TipJar { environment.tipJar }
 
     var body: some View {
-        List {
-            Section {
-                VStack(alignment: .leading, spacing: Spacing.s) {
-                    Text(L("Firelight is free, and stays free."))
-                        .font(Typography.sectionTitle)
-                        .foregroundStyle(Palette.primaryText)
-                    Text(L("Every feature is included for everyone. There is nothing to unlock, and a tip doesn't change anything in the app — it just says thank you."))
-                        .font(Typography.body)
-                        .foregroundStyle(Palette.secondaryText)
+        Section {
+            if tipJar.isLoading {
+                HStack(spacing: Spacing.s) {
+                    ProgressView()
+                    Text(L("Loading…")).foregroundStyle(Palette.secondaryText)
                 }
-                .padding(.vertical, Spacing.xs)
-                .accessibilityElement(children: .combine)
-            }
-
-            Section {
-                if tipJar.isLoading {
-                    HStack(spacing: Spacing.s) {
-                        ProgressView()
-                        Text(L("Loading…")).foregroundStyle(Palette.secondaryText)
-                    }
-                } else if tipJar.products.isEmpty {
-                    Text(L("The App Store isn't reachable right now."))
-                        .foregroundStyle(Palette.secondaryText)
-                } else {
-                    ForEach(tipJar.products, id: \.id) { product in
-                        Button {
-                            Task {
-                                isPurchasing = product.id
-                                await tipJar.purchase(product)
-                                isPurchasing = nil
+            } else if tipJar.products.isEmpty {
+                Text(L("The App Store isn't reachable right now."))
+                    .foregroundStyle(Palette.secondaryText)
+            } else {
+                ForEach(tipJar.products, id: \.id) { product in
+                    Button {
+                        Task {
+                            isPurchasing = product.id
+                            await tipJar.purchase(product)
+                            isPurchasing = nil
+                        }
+                    } label: {
+                        LabeledContent {
+                            if isPurchasing == product.id {
+                                ProgressView()
+                            } else {
+                                Text(verbatim: product.displayPrice)
+                                    .foregroundStyle(Palette.accent)
                             }
                         } label: {
-                            LabeledContent {
-                                if isPurchasing == product.id {
-                                    ProgressView()
-                                } else {
-                                    Text(verbatim: product.displayPrice)
-                                        .foregroundStyle(Palette.accent)
-                                }
-                            } label: {
-                                Label {
-                                    Text(verbatim: product.displayName)
-                                        .foregroundStyle(Palette.primaryText)
-                                } icon: {
-                                    Image(systemName: TipProduct(rawValue: product.id)?.symbolName ?? "heart")
-                                        .foregroundStyle(Palette.accent)
-                                }
+                            Label {
+                                Text(verbatim: product.displayName)
+                                    .foregroundStyle(Palette.primaryText)
+                            } icon: {
+                                Image(systemName: TipProduct(rawValue: product.id)?.symbolName ?? "heart")
+                                    .foregroundStyle(Palette.accent)
                             }
                         }
-                        .disabled(isPurchasing != nil)
                     }
+                    .disabled(isPurchasing != nil)
                 }
-            } header: {
-                Text(L("Tip jar"))
-            } footer: {
+            }
+            if tipJar.hasTipped {
+                Label(L("Tip received — thank you"), systemImage: "heart.fill")
+                    .foregroundStyle(Palette.accent)
+            }
+        } header: {
+            Text(L("Support Firelight"))
+        } footer: {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text(L("Every feature is included for everyone. There is nothing to unlock, and a tip doesn't change anything in the app — it just says thank you."))
                 if let failure = tipJar.failure {
                     Text(verbatim: failure).foregroundStyle(Palette.destructive)
                 }
             }
-
-            if tipJar.hasTipped {
-                Section {
-                    Label(L("Tip received — thank you"), systemImage: "heart.fill")
-                        .foregroundStyle(Palette.accent)
-                }
-            }
         }
-        .navigationTitle(Text(L("Support Firelight")))
-        .navigationBarTitleDisplayMode(.inline)
         .task { await tipJar.load() }
         .sheet(isPresented: Binding(
             get: { tipJar.lastThankedProduct != nil },

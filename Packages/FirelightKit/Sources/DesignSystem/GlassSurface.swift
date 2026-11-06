@@ -24,6 +24,20 @@ public extension View {
         firelightGlass(in: RoundedRectangle(cornerRadius: Radius.medium, style: .continuous))
     }
 
+    /// Paints Firelight's page colour behind the content.
+    ///
+    /// Worth stating plainly, because the app went a long time without it:
+    /// `Palette.background` was defined and never drawn, so every screen ran
+    /// on `systemGroupedBackground` and the warm palette existed only in the
+    /// source. Applied once at the root; `scrollContentBackground` reaches
+    /// the lists and forms below it so they sit on the page rather than
+    /// cutting a grey hole in it.
+    func firelightPage() -> some View {
+        self
+            .scrollContentBackground(.hidden)
+            .background(Palette.background.ignoresSafeArea())
+    }
+
     /// A card on the shelf: elevated surface, continuous corners, soft shadow.
     func firelightCard(cornerRadius: CGFloat = Radius.cover) -> some View {
         self

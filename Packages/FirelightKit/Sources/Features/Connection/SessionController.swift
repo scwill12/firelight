@@ -1,5 +1,6 @@
 import ABSKit
 import DemoKit
+import LocalKit
 import Foundation
 import Observation
 import Persistence
@@ -251,6 +252,32 @@ public final class SessionController {
             username: DemoMode.username,
             password: DemoMode.password
         )
+    }
+
+    /// Adds the library of files on this device and signs into it.
+    ///
+    /// The same path as a real server, for the same reason as the demo: what
+    /// the listener uses is the app, not a special mode of it.
+    @discardableResult
+    public func startDeviceLibrary() async throws -> UserSummary {
+        let deviceServerIDs = Set(servers.filter { DeviceLibrary.isDeviceLibrary(url: $0.remoteURL) }.map(\.id))
+        if let existing = users.first(where: { deviceServerIDs.contains($0.serverID) }) {
+            await switchTo(user: existing)
+            return existing
+        }
+        return try await addServer(
+            displayName: DeviceLibrary.serverName,
+            remoteURLText: DeviceLibrary.baseURL.absoluteString,
+            localURLText: nil,
+            username: DeviceLibrary.username,
+            password: DeviceLibrary.password
+        )
+    }
+
+    /// True when the app is currently showing the files on this device.
+    public var isShowingDeviceLibrary: Bool {
+        guard let activeServer else { return false }
+        return DeviceLibrary.isDeviceLibrary(url: activeServer.remoteURL)
     }
 
     /// True when the app is currently showing the demo library.
