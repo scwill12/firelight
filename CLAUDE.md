@@ -821,6 +821,70 @@ untouched. A `View` struct's static helpers are main-actor isolated: mark pure
 ones (`AuthorAvatar.initials`) `nonisolated`, or the test host crashes at the
 call and restarts, which shows as fewer tests run and a failed build.
 
+## The fire
+
+`FireStage` (DesignSystem/Fire.swift) is pure: days in a row, a fraction of a
+timer left, or a fraction of a goal fed all map onto the same six stages, and
+`FireView` draws them. The 3/7/30/100-day thresholds are the streak
+achievements', so the picture and the badges cannot disagree. Used on the Stats
+screen (`StreakFireSection`, which shows the **lifetime** streak, never the
+chosen period's), the streak widget (drawn still), the daily goal, the sleep
+timer (`PlaybackController.sleepFractionLeft`, peak-based so extending feeds
+the fire) and the opening screen. `FireMilestone` decides when to mark a new
+stage and `EmberBurst` does it once; both skip under Reduce Motion.
+
+A streak has a day of grace, so before today's listening the fire is *banked*
+(dim, still), not dead and not thriving.
+
+## Catch Me Up
+
+Reachable from the flame button in the reader's top bar (EPUB and PDF).
+`EPUBChapterText` reads backwards from the reader's place and stops at about
+18,000 characters. With no Readium positions it returns **nothing**: guessing a
+document's place in the book could hand the model text past the reader, and
+that cut is the whole feature. Needs Apple Intelligence; `CatchMeUpService`
+says why when it is missing. The model's output is the one thing the tests
+cannot judge — try it on a device.
+
+## EPUB highlights
+
+Selecting text in an EPUB adds a **Highlight** item to the selection menu. It is
+a custom Readium `EditingAction` delivered by selector along the responder
+chain, and `EPUBNavigatorViewController` cannot be subclassed (its designated
+initialiser is private), so the handler lives on `EPUBHostViewController`, which
+wraps the navigator as a child. The highlight keeps the selection's own
+locator, not the reader's current page, so turning the page before saving does
+not move it. PDFs still use the page-level path.
+
+A sheet driven by `.sheet(item:)` needs an item with a **stable identity**.
+`SelectedPassage` used to be rebuilt from a `String?` on every read, minting a
+new `UUID` each time; the sheet thought it was a different passage on every
+redraw and came back after being saved. Hold the item itself in `@State`.
+
+## The fire, continued
+
+- **Live Activity.** `ContentState.sleepFractionLeft` is optional so older
+  activities still decode. `PlaybackController` republishes only when the fire
+  changes *stage* (`republishIfFireChanged`), three updates over a timer, not
+  one a second. The Live Activity only exists if the listener turned it on.
+- **Share.** `StreakShareCard` is rendered with `ImageRenderer` in Fireside's
+  colours whatever the appearance, and carries only the number and the app name.
+- **Evening reminder.** Off by default; asks for notification permission only
+  when switched on. `FireReminderPlan` is pure and is the whole decision: no
+  streak, no reminder; already listened, tomorrow; not listened and past the
+  time, none. A notification cannot decide at delivery whether it is still
+  wanted, so it is rescheduled on opening the app and after each recorded
+  listen (`noteListened`, which only works once a day). Reading does not call
+  `noteListened`, so someone who reads and then leaves the app open past the
+  time is still nudged; the app being in the foreground suppresses the banner.
+- **Wind down.** `WindDownController` starts a 30-minute sleep timer, dims the
+  screen and moves the reader to Fireside, and undoes all three when the timer
+  ends. Brightness is restored only if it is still where we put it
+  (`WindDownRules.restoredBrightness`), and `reconcile` runs again on returning
+  to the app, because a timer that ends with the screen locked cannot set
+  brightness then. Whether iOS keeps a programmatic brightness change across a
+  lock is not verified.
+
 ## Housekeeping learned the hard way
 
 - `scripts/build.sh test` does **not** regenerate the project. A new file under
@@ -836,6 +900,15 @@ call and restarts, which shows as fewer tests run and a failed build.
   synchronous test calls (`ListsController.cleanedName`) must be `nonisolated`.
 - `UnsafeMutableAudioBufferListPointer` lives in `CoreAudio`, and is built with
   `AudioBufferList.allocate(maximumBuffers:)`.
+
+- When a Swift Testing suite fails with a wall of `'@const' value should be
+  initialized with a compile-time value` errors, those are fallout. The real
+  error is the one that is *not* a `@const`/`@section` line: `grep error: | grep
+  -v '@const\|@section'`. This time it was a test calling a main-actor
+  `View` static (`EPUBReaderView.preferences`) from a nonisolated suite.
+- Adding a parameter to a public view initialiser (even with a default) can
+  leave the widget target linking the old symbol: `Undefined symbol …
+  FireView.init`. `xcodebuild clean`, then retest.
 
 ## Rules that are not negotiable
 

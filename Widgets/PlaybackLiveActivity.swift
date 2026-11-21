@@ -20,7 +20,7 @@ struct PlaybackLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: "headphones")
+                    leadingIcon(context)
                         .font(.title3)
                         .foregroundStyle(Palette.accent)
                         .padding(.leading, Spacing.xs)
@@ -52,8 +52,13 @@ struct PlaybackLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                Image(systemName: context.state.isPlaying ? "headphones" : "pause.fill")
-                    .foregroundStyle(Palette.accent)
+                if let fraction = context.state.sleepFractionLeft {
+                    Image(systemName: Self.fireSymbol(fractionLeft: fraction))
+                        .foregroundStyle(Palette.ember)
+                } else {
+                    Image(systemName: context.state.isPlaying ? "headphones" : "pause.fill")
+                        .foregroundStyle(Palette.accent)
+                }
             } compactTrailing: {
                 remaining(context)
                     .font(.caption2)
@@ -61,8 +66,13 @@ struct PlaybackLiveActivity: Widget {
                     .foregroundStyle(Palette.secondaryText)
                     .frame(maxWidth: 48)
             } minimal: {
-                Image(systemName: "headphones")
-                    .foregroundStyle(Palette.accent)
+                if let fraction = context.state.sleepFractionLeft {
+                    Image(systemName: Self.fireSymbol(fractionLeft: fraction))
+                        .foregroundStyle(Palette.ember)
+                } else {
+                    Image(systemName: "headphones")
+                        .foregroundStyle(Palette.accent)
+                }
             }
             .keylineTint(Palette.accent)
         }
@@ -82,6 +92,17 @@ struct PlaybackLiveActivity: Widget {
                         .lineLimit(1)
                 }
                 Spacer(minLength: Spacing.m)
+                // A running sleep timer is a fire burning down. A Live
+                // Activity cannot animate, so it is drawn still and moves a
+                // stage at a time.
+                if let fraction = context.state.sleepFractionLeft {
+                    FireView(
+                        stage: FireStage(fractionLeft: fraction),
+                        size: Spacing.xl,
+                        isAnimated: false
+                    )
+                    .frame(width: Spacing.xxxl)
+                }
                 remaining(context)
                     .font(Typography.timecode)
                     .foregroundStyle(Palette.secondaryText)
@@ -93,6 +114,22 @@ struct PlaybackLiveActivity: Widget {
             controls(context)
         }
         .padding(Spacing.m)
+    }
+
+    @ViewBuilder
+    private func leadingIcon(_ context: ActivityViewContext<PlaybackActivityAttributes>) -> some View {
+        if let fraction = context.state.sleepFractionLeft {
+            Image(systemName: Self.fireSymbol(fractionLeft: fraction))
+                .foregroundStyle(Palette.ember)
+        } else {
+            Image(systemName: "headphones")
+        }
+    }
+
+    /// A flame while there is a fair amount of timer left, an outline when it
+    /// is nearly out. Same thresholds as `FireStage`, so every surface agrees.
+    nonisolated static func fireSymbol(fractionLeft: Double) -> String {
+        FireStage(fractionLeft: fractionLeft) >= .lit ? "flame.fill" : "flame"
     }
 
     private func controls(_ context: ActivityViewContext<PlaybackActivityAttributes>) -> some View {

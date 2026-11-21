@@ -60,6 +60,16 @@ public struct SleepTimerCalculator: Sendable, Hashable {
         return min(max(remaining / fadeDuration, 0), 1)
     }
 
+    /// How much of the timer is left, 1 at the start down to 0, for the fire
+    /// in the player. `peak` is the most time the timer has ever shown: it
+    /// grows when the timer is extended, so adding five minutes feeds the
+    /// fire instead of making it jump.
+    public static func fractionLeft(remaining: TimeInterval?, peak: TimeInterval) -> Double? {
+        guard let remaining else { return nil }
+        guard peak > 0 else { return 1 }
+        return min(max(remaining / peak, 0), 1)
+    }
+
     public func hasExpired(remaining: TimeInterval?) -> Bool {
         guard let remaining else { return false }
         return remaining <= 0

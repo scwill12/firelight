@@ -51,11 +51,48 @@ struct GoalsView: View {
             } footer: {
                 Text(L("A book counts when you finish it. Firelight keeps the count from your own listening history."))
             }
+
+            reminderSection
         }
         .firelightPage()
         .navigationTitle(Text(L("Goals")))
         .navigationBarTitleDisplayMode(.inline)
         .task { await goals.refresh(force: true) }
+    }
+
+    private var reminderSection: some View {
+        let reminder = environment.fireReminder
+        return Section {
+            Toggle(L("Evening reminder"), isOn: Binding(
+                get: { reminder.isEnabled },
+                set: { on in Task { await reminder.setEnabled(on) } }
+            ))
+            if reminder.isEnabled {
+                DatePicker(
+                    L("Remind me at"),
+                    selection: Binding(
+                        get: { Self.date(fromMinutes: reminder.minutes) },
+                        set: { date in Task { await reminder.setTime(minutes: Self.minutes(from: date)) } }
+                    ),
+                    displayedComponents: .hourAndMinute
+                )
+            }
+        } header: {
+            Text(L("Keep the fire lit"))
+        } footer: {
+            Text(reminder.isDenied
+                 ? L("Notifications are off for Firelight. Turn them on in the Settings app to get a reminder.")
+                 : L("One nudge in the evening, and only if you haven't listened or read yet and have a streak to keep. Nothing else is ever sent."))
+        }
+    }
+
+    nonisolated static func date(fromMinutes minutes: Int, calendar: Calendar = .current) -> Date {
+        calendar.date(bySettingHour: minutes / 60, minute: minutes % 60, second: 0, of: .now) ?? .now
+    }
+
+    nonisolated static func minutes(from date: Date, calendar: Calendar = .current) -> Int {
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        return (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
     }
 
     private func nearestMinuteChoice(_ minutes: Int) -> Int {
@@ -64,6 +101,12 @@ struct GoalsView: View {
 
     @ViewBuilder
     private func dailyProgress(_ progress: GoalProgress) -> some View {
+        HStack(spacing: Spacing.l) {
+            FireView(stage: FireStage(fractionFed: progress.dailyFraction), size: Spacing.xxl)
+            Text(progress.isDailyGoalMet ? L("Today's fire is fed.") : L("Feed today's fire."))
+                .font(Typography.sectionTitle)
+        }
+        .accessibilityElement(children: .combine)
         ProgressView(value: progress.dailyFraction)
             .tint(Palette.accent)
             .accessibilityLabel(Text(L("Today's progress")))

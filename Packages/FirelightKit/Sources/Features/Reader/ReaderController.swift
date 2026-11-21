@@ -1,6 +1,7 @@
 import ABSKit
 import Foundation
 import Observation
+import PDFKit
 import ConversionKit
 import Persistence
 import ReaderKit
@@ -353,7 +354,12 @@ public final class ReaderController {
     }
 
     @discardableResult
-    public func addHighlight(text: String, color: HighlightColor = .yellow, note: String? = nil) async -> Bool {
+    public func addHighlight(
+        text: String,
+        color: HighlightColor = .yellow,
+        note: String? = nil,
+        at locator: Locator? = nil
+    ) async -> Bool {
         guard let highlightStore, let serverID, let itemID,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return false }
@@ -363,9 +369,11 @@ public final class ReaderController {
             text: text,
             note: note,
             color: color,
-            locatorJSON: currentLocatorJSON ?? String(currentPage),
-            progression: progression,
-            chapterTitle: chapterTitle
+            // The selection's own place when there is one: the reader may have
+            // turned the page between selecting and saving.
+            locatorJSON: locator.flatMap(Self.json(from:)) ?? currentLocatorJSON ?? String(currentPage),
+            progression: locator?.locations.totalProgression ?? progression,
+            chapterTitle: locator?.title ?? chapterTitle
         )
         try? await highlightStore.add(highlight, serverID: serverID)
         await loadHighlights(itemID: itemID)
@@ -399,6 +407,57 @@ public final class ReaderController {
         } catch {
             return nil
         }
+    }
+
+    // MARK: - Catch Me Up
+
+    /// How much of the recent past a recap reads. About three model calls.
+    public static let recapCharacters = 18_000
+
+    /// Whether this book has text the recap can read. Comics are pictures.
+    public var canCatchMeUp: Bool {
+        switch content {
+        case .epub, .pdf: true
+        default: false
+        }
+    }
+
+    /// The text the reader has already read, most recent last, and **nothing
+    /// past their place**. That cut is the feature: see `CatchMeUp`.
+    public func textSoFar() async -> String {
+        switch content {
+        case .epub(let publication):
+            let chapters = await EPUBChapterText.recentChapters(
+                in: publication, upTo: progression, characters: Self.recapCharacters
+            )
+            let catchMeUp = CatchMeUp(chapterCount: max(chapters.count, 1))
+            return CatchMeUp.tail(
+                of: catchMeUp.text(from: chapters, upTo: progression),
+                maxCharacters: Self.recapCharacters
+            )
+        case .pdf(let url):
+            return Self.pdfText(at: url, beforePage: currentPage, characters: Self.recapCharacters)
+        default:
+            return ""
+        }
+    }
+
+    /// The pages before the one being read. The current page is left out: the
+    /// reader may be anywhere on it, and a page is too coarse to cut inside.
+    static func pdfText(at url: URL, beforePage page: Int, characters: Int) -> String {
+        guard let document = PDFDocument(url: url), page > 1 else { return "" }
+        var pieces: [String] = []
+        var total = 0
+        var index = min(page - 2, document.pageCount - 1)
+        while index >= 0, total < characters {
+            if let text = document.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                pieces.append(text)
+                total += text.count
+            }
+            index -= 1
+        }
+        return CatchMeUp.tail(of: pieces.reversed().joined(separator: "\n\n"), maxCharacters: characters)
     }
 
     // MARK: - Helpers

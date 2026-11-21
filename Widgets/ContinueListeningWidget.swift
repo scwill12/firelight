@@ -219,14 +219,15 @@ struct StreakView: View {
             Text(verbatim: "\(days) day streak")
         case .accessoryCircular:
             VStack(spacing: 0) {
-                Image(systemName: "flame.fill").font(.caption)
+                // The outline is a fire that has gone to coals.
+                Image(systemName: FireStage(streakDays: days) == .coals ? "flame" : "flame.fill")
+                    .font(.caption)
                 Text(verbatim: "\(days)").font(.headline)
             }
         default:
             VStack(spacing: Spacing.xs) {
-                Image(systemName: "flame.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(Palette.accent)
+                // A widget cannot animate, so the fire is drawn still.
+                FireView(stage: FireStage(streakDays: days), size: Spacing.xxl, isAnimated: false)
                 Text(verbatim: "\(days)")
                     .font(.system(size: 40, weight: .semibold, design: .rounded))
                     .foregroundStyle(Palette.primaryText)

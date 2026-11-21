@@ -89,8 +89,8 @@ struct HomeView: View {
 
     private var serverEmptyState: some View {
         EmptyStateView(
-            systemImage: "books.vertical",
-            title: Text(L("Nothing on your shelf yet")),
+            systemImage: "flame",
+            title: Text(L("The fire's waiting for a story")),
             message: Text(L("Pull down to fetch your library from the server.")),
             actionLabel: Text(L("Refresh")),
             action: { Task { await library.refresh() } }

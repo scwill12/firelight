@@ -48,7 +48,19 @@ public final class PlaybackController: PlaybackIntentHandling {
     // Sleep timer
     public var sleepMode: SleepTimerMode { sleepState.mode }
     @ObservationIgnored private var sleepState = SleepTimerState()
+    @ObservationIgnored private var publishedFireStage: FireStage?
     public private(set) var sleepRemaining: TimeInterval?
+    /// The most time the running timer has shown, so the player's fire can
+    /// burn down in proportion. Zero when no timer is running.
+    public private(set) var sleepPeak: TimeInterval = 0
+
+    /// 1 when the timer was just set, down to 0 as it runs out.
+    public var sleepFractionLeft: Double? {
+        SleepTimerCalculator.fractionLeft(remaining: sleepRemaining, peak: sleepPeak)
+    }
+
+    /// Called when the sleep timer stops, whether it ran out or was turned off.
+    @ObservationIgnored public var onSleepTimerEnded: (@MainActor () -> Void)?
 
     public let engine = AudioEngine()
 
@@ -334,9 +346,11 @@ public final class PlaybackController: PlaybackIntentHandling {
             isPlaying: isPlaying,
             chapterEnd: chapters.endOfChapter(at: position)
         )
+        sleepPeak = 0
         if mode == .off {
             sleepRemaining = nil
             engine.setVolume(1)
+            onSleepTimerEnded?()
         }
         updateSleepTimer()
     }
@@ -350,12 +364,15 @@ public final class PlaybackController: PlaybackIntentHandling {
     }
 
     private func updateSleepTimer() {
+        defer { republishIfFireChanged() }
         guard sleepState.isActive else {
             sleepRemaining = nil
+            sleepPeak = 0
             return
         }
         sleepState.follow(position: position, chapterEnd: chapters.endOfChapter(at: position))
         sleepRemaining = sleepState.remaining(now: .now, position: position, rate: rate)
+        if let sleepRemaining { sleepPeak = max(sleepPeak, sleepRemaining) }
         engine.setVolume(sleepCalculator.volumeMultiplier(remaining: sleepRemaining))
 
         if isPlaying, sleepState.hasExpired(now: .now, position: position, rate: rate) {
@@ -364,6 +381,16 @@ public final class PlaybackController: PlaybackIntentHandling {
             engine.setVolume(1)
             Haptics.timerEnded()
         }
+    }
+
+    /// The Live Activity draws the sleep timer as a fire, and is only updated
+    /// when something meaningful changes. The fire changing stage is one: three
+    /// updates over a whole timer, not one a second.
+    private func republishIfFireChanged() {
+        let stage = sleepFractionLeft.map(FireStage.init(fractionLeft:))
+        guard stage != publishedFireStage else { return }
+        publishedFireStage = stage
+        updateNowPlaying()
     }
 
     // MARK: - Chapter-relative time
@@ -593,7 +620,8 @@ public final class PlaybackController: PlaybackIntentHandling {
             chapterTitle: currentChapter?.title,
             position: position,
             duration: duration,
-            isPlaying: isPlaying
+            isPlaying: isPlaying,
+            sleepFractionLeft: sleepFractionLeft
         )
         // The system's Now Playing control already covers the lock screen and
         // the Dynamic Island. This is only added when the listener asked for

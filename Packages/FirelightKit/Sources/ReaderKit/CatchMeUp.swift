@@ -61,6 +61,25 @@ public struct CatchMeUp: Sendable {
         .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The most recent `maxCharacters` of `text`, starting on a paragraph.
+    ///
+    /// A recap of three long chapters would mean a dozen model calls in a row.
+    /// The newest text is what a returning reader has lost, so the oldest goes.
+    public static func tail(of text: String, maxCharacters: Int) -> String {
+        guard maxCharacters > 0 else { return "" }
+        guard text.count > maxCharacters else { return text }
+
+        let cut = text.index(text.endIndex, offsetBy: -maxCharacters)
+        let window = text[cut...]
+        // Start at the next paragraph break so the model is not handed half a
+        // sentence; if there is none, a hard cut is all that is left.
+        if let paragraph = window.range(of: "\n\n") {
+            let trimmed = window[paragraph.upperBound...]
+            if !trimmed.isEmpty { return String(trimmed) }
+        }
+        return String(window)
+    }
+
     /// Takes the first `fraction` of a chapter, ending on a sentence so the
     /// model is not handed half a clause.
     static func prefix(of text: String, fraction: Double) -> String {

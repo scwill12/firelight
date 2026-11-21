@@ -50,6 +50,10 @@ public final class AppEnvironment {
     public let lists: ListsController
     /// Daily and yearly listening goals.
     public let goals: GoalsController
+    /// The optional evening nudge to keep the streak going.
+    public let fireReminder = FireReminderController()
+    /// Sleep timer, dimmer screen and Fireside reader, as one switch.
+    let windDown = WindDownController()
     /// Books and audiobooks the listener put on this device by hand.
     public let deviceLibrary: LocalLibrary
     /// Set when a file was opened in Firelight and the listener has not yet
@@ -178,6 +182,7 @@ public final class AppEnvironment {
         let player = self.player
 
         let goals = self.goals
+        let fireReminder = self.fireReminder
         player.onRecordPosition = { itemID, episodeID, currentTime, duration, listened in
             Task {
                 await sync.record(
@@ -189,7 +194,12 @@ public final class AppEnvironment {
                 )
                 // Throttled inside, so this is cheap to call on every write.
                 await goals.refresh()
+                await fireReminder.noteListened()
             }
+        }
+        player.onSleepTimerEnded = { [weak self] in
+            guard let self else { return }
+            windDown.reconcile(timerActive: false, reader: reader)
         }
         player.onSessionBegan = { sync.beginSession() }
         player.onSessionEnded = { sync.endSession() }
@@ -361,7 +371,10 @@ public final class AppEnvironment {
     /// reconnect and when the app comes back to the foreground.
     public func syncProgress() async {
         await sync.drain()
-        await sync.refreshStreak()
+        windDown.reconcile(timerActive: player.sleepRemaining != nil, reader: reader)
+        if let status = await sync.refreshStreak() {
+            await fireReminder.update(status)
+        }
         await goals.refresh(force: true)
         guard let client = session.client() else { return }
         if let progress = try? await client.myProgress() {

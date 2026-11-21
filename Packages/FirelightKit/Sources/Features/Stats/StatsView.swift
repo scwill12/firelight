@@ -29,6 +29,17 @@ struct StatsView: View {
                 .listRowBackground(Color.clear)
             }
 
+            // The fire is about now, not about the chosen period: switching the
+            // chart to "this week" must not put out a hundred-day fire.
+            if !isLoading, let lifetimeStats {
+                StreakFireSection(
+                    days: lifetimeStats.currentStreak,
+                    listenedToday: lifetimeStats.days.contains {
+                        Calendar.current.isDateInToday($0.date) && $0.seconds > 0
+                    }
+                )
+            }
+
             if isLoading {
                 Section { HStack { ProgressView(); Text(L("Working it out…")) } }
             } else if let stats, !stats.days.isEmpty {
@@ -64,7 +75,7 @@ struct StatsView: View {
                 }
             } else {
                 Section {
-                    Text(L("Nothing listened to in this period yet."))
+                    Text(L("Nothing yet this period. The fire is waiting."))
                         .foregroundStyle(Palette.secondaryText)
                 }
             }
@@ -78,7 +89,7 @@ struct StatsView: View {
                     }
                 }
             } header: {
-                Text(L("Your Year in Books"))
+                Text(L("Your year by the fire"))
             } footer: {
                 Text(L("Any year, whenever you like. In December Firelight will bring up the new one."))
             }

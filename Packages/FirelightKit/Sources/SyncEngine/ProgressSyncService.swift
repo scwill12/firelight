@@ -228,14 +228,18 @@ public final class ProgressSyncService {
     ///
     /// Done here because this is the only place that can see the journal, and
     /// a widget cannot compute it for itself.
-    public func refreshStreak() async {
-        guard let store, let serverID = serverIDProvider() else { return }
+    @discardableResult
+    public func refreshStreak() async -> StreakStatus? {
+        guard let store, let serverID = serverIDProvider() else { return nil }
         // A year is plenty: a streak longer than that is not going to be
         // broken by a window this wide.
         let since = Date.now.addingTimeInterval(-370 * 86_400)
-        guard let days = try? await store.listeningDays(serverID: serverID, since: since) else { return }
-        SharedState.listeningStreak = ListeningStreak().currentStreak(from: days)
+        guard let days = try? await store.listeningDays(serverID: serverID, since: since) else { return nil }
+        let streak = ListeningStreak()
+        let status = StreakStatus(days: streak.currentStreak(from: days), listenedToday: streak.listenedToday(from: days))
+        SharedState.listeningStreak = status.days
         WidgetRefresher.reload()
+        return status
     }
 
     /// Where the listener stands against their goals, from the journal.

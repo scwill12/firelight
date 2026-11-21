@@ -2,6 +2,7 @@ import DesignSystem
 import ConversionKit
 import Persistence
 import ReaderKit
+import ReadiumShared
 import SwiftUI
 
 /// The reading surface, whichever viewer the file needs.
@@ -19,9 +20,14 @@ struct ReaderView: View {
 
     @State private var isShowingSettings = false
     @State private var isShowingHighlights = false
+    @State private var isShowingCatchMeUp = false
     @State private var isShowingChrome = true
     @State private var chromeTimer: Task<Void, Never>?
-    @State private var selectedText: String?
+    /// The passage being saved as a highlight. Held as one value with its own
+    /// identity: an identity made fresh on every read made the sheet think it
+    /// was a different passage each time the screen redrew, so it came back
+    /// after being saved.
+    @State private var selection: SelectedPassage?
 
     private var reader: ReaderController { environment.reader }
 
@@ -51,12 +57,12 @@ struct ReaderView: View {
         }
         .sheet(isPresented: $isShowingSettings) { ReaderSettingsSheet() }
         .sheet(isPresented: $isShowingHighlights) { HighlightsSheet() }
-        .sheet(item: Binding(
-            get: { selectedText.map { SelectedPassage(text: $0) } },
-            set: { if $0 == nil { selectedText = nil } }
-        )) { passage in
+        .sheet(isPresented: $isShowingCatchMeUp) { CatchMeUpSheet() }
+        .sheet(item: $selection) { passage in
             AddHighlightSheet(text: passage.text) { color, note in
-                Task { await reader.addHighlight(text: passage.text, color: color, note: note) }
+                Task {
+                    await reader.addHighlight(text: passage.text, color: color, note: note, at: passage.locator)
+                }
             }
         }
     }
@@ -91,8 +97,11 @@ struct ReaderView: View {
                 settings: reader.settings,
                 navigationRequest: reader.navigationRequest,
                 onLocatorChange: { reader.locationChanged(locator: $0) },
-                onSelection: { text, _ in selectedText = text },
-                onTap: { toggleChrome() }
+                onSelection: { text, locator in
+                    selection = SelectedPassage(text: text, locator: locator)
+                },
+                onTap: { toggleChrome() },
+                highlightTitle: L("Highlight")
             )
             .ignoresSafeArea(edges: .bottom)
 
@@ -108,7 +117,7 @@ struct ReaderView: View {
                     get: { reader.pageCount },
                     set: { reader.pageCount = $0 }
                 ),
-                onSelection: { selectedText = $0 }
+                onSelection: { selection = SelectedPassage(text: $0, locator: nil) }
             )
             .ignoresSafeArea(edges: .bottom)
             .onTapGesture { toggleChrome() }
@@ -162,7 +171,7 @@ struct ReaderView: View {
         chromeTimer = Task {
             try? await Task.sleep(for: Motion.chromeLinger)
             guard !Task.isCancelled else { return }
-            guard !isShowingSettings, !isShowingHighlights, selectedText == nil else { return }
+            guard !isShowingSettings, !isShowingHighlights, !isShowingCatchMeUp, selection == nil else { return }
             withAnimation(Motion.quick) { isShowingChrome = false }
         }
     }
@@ -184,6 +193,13 @@ struct ReaderView: View {
                 Spacer()
 
                 if audio != nil { audioMenu }
+
+                if reader.canCatchMeUp {
+                    Button { isShowingCatchMeUp = true } label: {
+                        Image(systemName: "flame")
+                    }
+                    .accessibilityLabel(L("Catch me up"))
+                }
 
                 Button { isShowingHighlights = true } label: {
                     Image(systemName: "bookmark")
@@ -358,4 +374,6 @@ extension ReaderView {
 struct SelectedPassage: Identifiable {
     let id = UUID()
     let text: String
+    /// Where it is, for an EPUB. A PDF has only the page.
+    let locator: Locator?
 }

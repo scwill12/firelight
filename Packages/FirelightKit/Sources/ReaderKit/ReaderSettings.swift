@@ -4,6 +4,9 @@ import Foundation
 public enum ReaderTheme: String, Sendable, Hashable, Codable, CaseIterable {
     case white
     case sepia
+    /// Warm and dark, for reading by a low light: the page of a book held
+    /// near a fire. Dim brown rather than black, amber rather than white.
+    case fireside
     case grey
     /// Pure black, for OLED screens at night.
     case trueBlack
@@ -14,6 +17,7 @@ public enum ReaderTheme: String, Sendable, Hashable, Codable, CaseIterable {
         switch self {
         case .white: "White"
         case .sepia: "Sepia"
+        case .fireside: "Fireside"
         case .grey: "Grey"
         case .trueBlack: "True black"
         case .system: "Match system"
@@ -26,6 +30,7 @@ public enum ReaderTheme: String, Sendable, Hashable, Codable, CaseIterable {
         switch self {
         case .white: ((1.0, 1.0, 1.0), (0.11, 0.11, 0.12))
         case .sepia: ((0.98, 0.95, 0.88), (0.24, 0.19, 0.13))
+        case .fireside: ((0.10, 0.07, 0.05), (0.92, 0.78, 0.58))
         case .grey: ((0.26, 0.26, 0.28), (0.90, 0.90, 0.91))
         case .trueBlack: ((0.0, 0.0, 0.0), (0.78, 0.78, 0.80))
         case .system: nil

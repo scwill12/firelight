@@ -38,6 +38,7 @@ public struct OnboardingView: View {
     public var body: some View {
         NavigationStack {
             Form {
+                if isFirstServer { welcomeSection }
                 addressSection
                 if check?.isReachable == true {
                     signInSection
@@ -65,6 +66,27 @@ public struct OnboardingView: View {
         }
         .sheet(isPresented: $isShowingInvitation) { PasteInvitationView() }
         .tint(Palette.accent)
+    }
+
+    // MARK: - Welcome
+
+    /// The first thing anyone sees. A small fire and one line, so the app has
+    /// a face before it asks for an address.
+    private var welcomeSection: some View {
+        Section {
+            HStack(spacing: Spacing.l) {
+                FireView(stage: .steady, size: Spacing.xxl)
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    Text(L("Pull up a seat."))
+                        .font(Typography.detailTitle)
+                    Text(L("A free app for your own Audiobookshelf server."))
+                        .font(Typography.itemSubtitle)
+                        .foregroundStyle(Palette.secondaryText)
+                }
+            }
+            .padding(.vertical, Spacing.s)
+            .accessibilityElement(children: .combine)
+        }
     }
 
     // MARK: - Address

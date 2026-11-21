@@ -325,7 +325,9 @@ struct PlayerView: View {
             ) { isShowingBookmarks = true }
 
             secondaryButton(
-                systemImage: player.sleepRemaining == nil ? "moon" : "moon.fill",
+                // Off it is the moon; running it is a fire that burns down
+                // with the timer and goes to an outline at the last spark.
+                systemImage: Self.sleepSymbol(fractionLeft: player.sleepFractionLeft),
                 caption: sleepLabel,
                 label: L("Sleep timer"),
                 isHighlighted: player.sleepRemaining != nil
@@ -384,6 +386,12 @@ struct PlayerView: View {
             let left = max(0, bookDuration - position)
             return L("Book \(PlaybackController.timecode(position)) · −\(PlaybackController.timecode(left))")
         }
+    }
+
+    /// The sleep tile's symbol for how much of the timer is left.
+    nonisolated static func sleepSymbol(fractionLeft: Double?) -> String {
+        guard let fractionLeft else { return "moon" }
+        return fractionLeft >= 0.34 ? "flame.fill" : "flame"
     }
 
     private var sleepLabel: String {

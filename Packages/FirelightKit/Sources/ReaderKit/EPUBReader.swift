@@ -68,7 +68,10 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
     private let onSelection: (String, Locator) -> Void
     private let navigationRequest: NavigationRequest?
     private let onTap: () -> Void
+    private let highlightTitle: String
 
+    /// `highlightTitle` is the name of the item added to the selection menu.
+    /// It is passed in because this module has no string catalog of its own.
     public init(
         publication: Publication,
         initialLocator: Locator?,
@@ -76,8 +79,10 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
         navigationRequest: NavigationRequest? = nil,
         onLocatorChange: @escaping (Locator) -> Void,
         onSelection: @escaping (String, Locator) -> Void = { _, _ in },
-        onTap: @escaping () -> Void = {}
+        onTap: @escaping () -> Void = {},
+        highlightTitle: String = "Highlight"
     ) {
+        self.highlightTitle = highlightTitle
         self.onTap = onTap
         self.publication = publication
         self.initialLocator = initialLocator
@@ -89,17 +94,26 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
 
     public func makeUIViewController(context: Context) -> UIViewController {
         do {
+            var config = EPUBNavigatorViewController.Configuration(
+                preferences: Self.preferences(from: settings)
+            )
+            config.editingActions.append(EditingAction(
+                title: highlightTitle,
+                action: #selector(EPUBHostViewController.highlightSelection(_:))
+            ))
             let navigator = try EPUBNavigatorViewController(
                 publication: publication,
                 initialLocation: initialLocator,
-                config: EPUBNavigatorViewController.Configuration(
-                    preferences: Self.preferences(from: settings)
-                ),
+                config: config,
                 httpServer: EPUBPublicationOpener.shared.httpServer
             )
             navigator.delegate = context.coordinator
             context.coordinator.navigator = navigator
-            return navigator
+            let host = EPUBHostViewController(navigator: navigator)
+            host.onHighlight = { [weak coordinator = context.coordinator] text, locator in
+                coordinator?.onSelection?(text, locator)
+            }
+            return host
         } catch {
             // A book Readium cannot open is a real state, not a crash.
             return UIHostingController(rootView: ReaderFailureView())
@@ -126,6 +140,7 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
     /// Maps Firelight's settings onto Readium's.
     static func preferences(from settings: ReaderSettings) -> EPUBPreferences {
         EPUBPreferences(
+            backgroundColor: Self.color(settings.theme.colors?.background, only: settings.theme == .fireside),
             columnCount: settings.allowsTwoColumns ? nil : .one,
             fontFamily: settings.font.familyName.map { FontFamily(rawValue: $0) },
             fontSize: settings.fontScale,
@@ -134,15 +149,28 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
             pageMargins: max(0.5, settings.margin / 20),
             scroll: settings.pageTurn == .scroll,
             textAlign: settings.isJustified ? .justify : .start,
+            textColor: Self.color(settings.theme.colors?.text, only: settings.theme == .fireside),
             theme: Self.theme(from: settings.theme)
         )
+    }
+
+    /// Readium's themes are light, dark and sepia. Fireside is a dark theme
+    /// with its own page and text colours, which have to be set outright.
+    static func color(
+        _ components: (r: Double, g: Double, b: Double)?,
+        only applies: Bool
+    ) -> ReadiumNavigator.Color? {
+        guard applies, let components else { return nil }
+        return ReadiumNavigator.Color(uiColor: UIColor(
+            red: components.r, green: components.g, blue: components.b, alpha: 1
+        ))
     }
 
     static func theme(from theme: ReaderTheme) -> ReadiumNavigator.Theme? {
         switch theme {
         case .white: .light
         case .sepia: .sepia
-        case .grey, .trueBlack: .dark
+        case .grey, .trueBlack, .fireside: .dark
         case .system: nil
         }
     }
@@ -175,6 +203,51 @@ public struct EPUBReaderView: UIViewControllerRepresentable {
             // Readium asks us to present this. Nothing here is actionable by a
             // reader mid-page, so it is swallowed rather than shown.
         }
+    }
+}
+
+/// Holds the EPUB navigator, and answers the item added to its selection menu.
+///
+/// A custom `EditingAction` is delivered by selector along the responder
+/// chain, and Readium's own initialisers cannot be subclassed, so the handler
+/// lives on the controller that wraps the navigator, which is where its
+/// documentation says to put it. The selection is read at the moment of the
+/// tap, so it can never highlight something other than what was selected.
+final class EPUBHostViewController: UIViewController {
+    private let navigator: EPUBNavigatorViewController
+    var onHighlight: ((String, Locator) -> Void)?
+
+    init(navigator: EPUBNavigatorViewController) {
+        self.navigator = navigator
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        addChild(navigator)
+        navigator.view.frame = view.bounds
+        navigator.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(navigator.view)
+        navigator.didMove(toParent: self)
+    }
+
+    @objc func highlightSelection(_ sender: Any?) {
+        guard let selection = navigator.currentSelection,
+              let text = Self.passage(from: selection.locator)
+        else { return }
+        navigator.clearSelection()
+        onHighlight?(text, selection.locator)
+    }
+
+    /// The selected words, or nil when the selection holds none.
+    static func passage(from locator: Locator) -> String? {
+        let text = locator.text.highlight?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text?.isEmpty == false ? text : nil
     }
 }
 

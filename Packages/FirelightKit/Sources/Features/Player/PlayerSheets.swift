@@ -15,6 +15,16 @@ struct SleepTimerSheet: View {
             List {
                 if let remaining = player.sleepRemaining {
                     Section {
+                        HStack(spacing: Spacing.l) {
+                            FireView(
+                                stage: FireStage(fractionLeft: player.sleepFractionLeft ?? 1),
+                                size: Spacing.xxxl
+                            )
+                            Text(L("Letting the fire burn down"))
+                                .font(Typography.detailTitle)
+                        }
+                        .padding(.vertical, Spacing.s)
+                        .accessibilityElement(children: .combine)
                         LabeledContent {
                             Text(verbatim: PlaybackController.timecode(remaining))
                                 .monospacedDigit()
@@ -30,6 +40,19 @@ struct SleepTimerSheet: View {
                         }
                     } footer: {
                         Text(L("Shake your phone to add five minutes without unlocking it. The volume fades over the last 30 seconds."))
+                    }
+                }
+
+                if player.sleepRemaining == nil {
+                    Section {
+                        Button {
+                            environment.windDown.begin(player: player, reader: environment.reader)
+                            dismiss()
+                        } label: {
+                            Label(L("Wind down for the night"), systemImage: "flame")
+                        }
+                    } footer: {
+                        Text(L("Starts a 30-minute timer, dims the screen and puts the reader on Fireside. All of it is put back when the timer ends."))
                     }
                 }
 

@@ -17,19 +17,25 @@ public struct PlaybackActivityAttributes: ActivityAttributes {
         public var isPlaying: Bool
         /// Lets the Island show a live countdown without an update per second.
         public var updatedAt: Date
+        /// How much of a running sleep timer is left, 1 down to 0, or nil with
+        /// no timer. The Live Activity draws it as a fire burning down. Optional
+        /// so an activity encoded before this existed still decodes.
+        public var sleepFractionLeft: Double?
 
         public init(
             chapterTitle: String? = nil,
             position: TimeInterval,
             duration: TimeInterval,
             isPlaying: Bool,
-            updatedAt: Date = .now
+            updatedAt: Date = .now,
+            sleepFractionLeft: Double? = nil
         ) {
             self.chapterTitle = chapterTitle
             self.position = position
             self.duration = duration
             self.isPlaying = isPlaying
             self.updatedAt = updatedAt
+            self.sleepFractionLeft = sleepFractionLeft
         }
 
         public var fraction: Double {

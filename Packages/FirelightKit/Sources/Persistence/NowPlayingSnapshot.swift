@@ -157,6 +157,12 @@ public struct ListeningStreak: Sendable {
         return streak
     }
 
+    /// Whether any of the days is today.
+    public func listenedToday(from dates: [Date], now: Date = .now) -> Bool {
+        let today = calendar.startOfDay(for: now)
+        return dates.contains { calendar.startOfDay(for: $0) == today }
+    }
+
     /// The longest run in the history, for the stats screen in Phase 17.
     public func longestStreak(from dates: [Date]) -> Int {
         let days = Set(dates.map { calendar.startOfDay(for: $0) }).sorted()
