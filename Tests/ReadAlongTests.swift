@@ -652,3 +652,128 @@ struct ReadAlongSessionTests {
         #expect(session.deviceStatus == nil)
     }
 }
+
+// MARK: - Sending to the reader
+
+/// Answers every request from a closure, so the uploader runs through the real
+/// URLSession stack without a network.
+private final class StubReaderProtocol: URLProtocol, @unchecked Sendable {
+    struct Captured: Sendable {
+        var url: URL?
+        var contentType: String?
+        var body: Data
+    }
+
+    nonisolated(unsafe) static var respond: (@Sendable (URLRequest) -> (Int, Data))?
+    nonisolated(unsafe) static var captured: Captured?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var body = request.httpBody ?? Data()
+        // URLSession moves the body into a stream before a protocol sees it.
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(buffer, count: count)
+            }
+            stream.close()
+        }
+        Self.captured = Captured(url: request.url, contentType: request.value(forHTTPHeaderField: "Content-Type"), body: body)
+        let (status, data) = Self.respond?(request) ?? (500, Data())
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("Sending to the reader", .serialized)
+struct X4UploaderTests {
+    private func uploader(host: String = "crosspoint.local") throws -> X4Uploader {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubReaderProtocol.self]
+        return try X4Uploader(host: host, session: URLSession(configuration: configuration))
+    }
+
+    @Test("Only plain host names and addresses are accepted")
+    func hosts() throws {
+        _ = try uploader(host: "192.168.1.20")
+        _ = try uploader(host: "reader.local")
+        #expect(throws: X4Uploader.Failure.invalidHost("evil.com/path")) { try X4Uploader(host: "evil.com/path") }
+        #expect(throws: X4Uploader.Failure.invalidHost("a b")) { try X4Uploader(host: "a b") }
+        #expect(throws: X4Uploader.Failure.invalidHost("  ")) { try X4Uploader(host: "  ") }
+    }
+
+    @Test("File names keep letters and a few marks, and never come out empty")
+    func names() {
+        #expect(X4Uploader.fileName(for: "The Hobbit: There & Back Again", extension: "epub") == "The Hobbit There  Back Again.epub")
+        #expect(X4Uploader.fileName(for: "../../etc/passwd", extension: "epub") == "etcpasswd.epub")
+        #expect(X4Uploader.fileName(for: "???", extension: "align") == "Book.align")
+        #expect(X4Uploader.fileName(for: "Les Misérables", extension: "epub") == "Les Misérables.epub")
+        #expect(X4Uploader.fileName(for: String(repeating: "a", count: 200), extension: "epub").count == 85)
+    }
+
+    @Test("Status is accepted only from CrossPoint firmware")
+    func status() async throws {
+        StubReaderProtocol.respond = { _ in (200, Data(#"{"version":"2.1.0","firmwareFamily":"crosspoint","ip":"10.0.0.5","device":"X4"}"#.utf8)) }
+        let status = try await uploader().status()
+        #expect(status.version == "2.1.0")
+        #expect(status.ip == "10.0.0.5")
+
+        StubReaderProtocol.respond = { _ in (200, Data(#"{"hello":"world"}"#.utf8)) }
+        await #expect(throws: X4Uploader.Failure.notACrossPoint) { try await uploader().status() }
+
+        StubReaderProtocol.respond = { _ in (404, Data()) }
+        await #expect(throws: X4Uploader.Failure.notACrossPoint) { try await uploader().status() }
+    }
+
+    @Test("An upload is a multipart POST with the path, the name and the bytes")
+    func upload() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("x4-test-\(UUID().uuidString).epub")
+        let payload = Data((0..<5_000).map { UInt8($0 % 251) })
+        try payload.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        StubReaderProtocol.respond = { _ in (200, Data("File uploaded successfully".utf8)) }
+        try await uploader().upload(file, as: "My Book.epub", directory: "/Books")
+
+        let captured = try #require(StubReaderProtocol.captured)
+        let components = URLComponents(url: try #require(captured.url), resolvingAgainstBaseURL: false)
+        #expect(components?.host == "crosspoint.local")
+        #expect(components?.path == "/upload")
+        #expect(components?.queryItems?.first { $0.name == "path" }?.value == "/Books")
+        #expect(components?.queryItems?.first { $0.name == "overwrite" }?.value == "1")
+        let contentType = try #require(captured.contentType)
+        #expect(contentType.hasPrefix("multipart/form-data; boundary="))
+        let text = String(decoding: captured.body, as: UTF8.self)
+        #expect(text.contains("filename=\"My Book.epub\""))
+        #expect(captured.body.range(of: payload) != nil)
+    }
+
+    @Test("A refusal carries the reader's own words")
+    func refused() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("x4-test-\(UUID().uuidString).epub")
+        try Data("x".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        StubReaderProtocol.respond = { _ in (400, Data("File already exists: a.epub".utf8)) }
+        await #expect(throws: X4Uploader.Failure.rejected(status: 400, message: "File already exists: a.epub")) {
+            try await uploader().upload(file, as: "a.epub", overwrite: false)
+        }
+    }
+
+    @Test("A missing file is reported before anything is sent")
+    func missingFile() async throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("nope-\(UUID().uuidString)")
+        await #expect(throws: X4Uploader.Failure.unreadableFile) {
+            try await uploader().upload(missing, as: "a.epub")
+        }
+    }
+}
