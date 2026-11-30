@@ -777,3 +777,74 @@ struct X4UploaderTests {
         }
     }
 }
+
+// MARK: - Watching the player
+
+@Suite("Watching the player")
+struct PlayerObserverTests {
+    private func sample(_ playing: Bool, _ position: TimeInterval, rate: Double = 1, at: TimeInterval) -> PlayerObserver.Sample {
+        .init(isPlaying: playing, position: position, rate: rate, at: at)
+    }
+
+    @Test("The first sample is state, not an event")
+    func first() {
+        var observer = PlayerObserver()
+        let (player, change) = observer.observe(sample(true, 12.5, at: 0))
+        #expect(change == .progress)
+        #expect(player.bookTimeMs == 12_500)
+    }
+
+    @Test("Playing and pausing are noticed")
+    func startStop() {
+        var observer = PlayerObserver()
+        _ = observer.observe(sample(false, 10, at: 0))
+        #expect(observer.observe(sample(true, 10, at: 0.25)).1 == .started)
+        #expect(observer.observe(sample(true, 10.25, at: 0.5)).1 == .progress)
+        #expect(observer.observe(sample(false, 10.5, at: 0.75)).1 == .paused)
+    }
+
+    @Test("A rate change is its own event")
+    func rate() {
+        var observer = PlayerObserver()
+        _ = observer.observe(sample(true, 10, rate: 1, at: 0))
+        #expect(observer.observe(sample(true, 10.25, rate: 1.5, at: 0.25)).1 == .rateChanged)
+    }
+
+    @Test("Playing at speed is not a seek, but a jump is")
+    func seeks() {
+        var observer = PlayerObserver()
+        _ = observer.observe(sample(true, 100, rate: 2, at: 0))
+        #expect(observer.observe(sample(true, 100.5, rate: 2, at: 0.25)).1 == .progress)
+        #expect(observer.observe(sample(true, 160, rate: 2, at: 0.5)).1 == .seeked)
+        #expect(observer.observe(sample(true, 130, rate: 2, at: 0.75)).1 == .seeked)
+    }
+
+    @Test("A scrub while paused is a seek")
+    func pausedSeek() {
+        var observer = PlayerObserver()
+        _ = observer.observe(sample(false, 50, at: 0))
+        #expect(observer.observe(sample(false, 50, at: 0.25)).1 == .progress)
+        #expect(observer.observe(sample(false, 900, at: 0.5)).1 == .seeked)
+    }
+
+    @Test("A long gap between samples does not look like a seek while playing")
+    func gap() {
+        var observer = PlayerObserver()
+        _ = observer.observe(sample(true, 10, at: 0))
+        #expect(observer.observe(sample(true, 70, at: 60)).1 == .progress)
+    }
+
+    @Test("After a reset the next sample is fresh state")
+    func reset() {
+        var observer = PlayerObserver()
+        _ = observer.observe(sample(true, 10, at: 0))
+        observer.reset()
+        #expect(observer.observe(sample(true, 900, at: 1)).1 == .progress)
+    }
+
+    @Test("Positions are clamped into a time the wire can carry")
+    func clamping() {
+        var observer = PlayerObserver()
+        #expect(observer.observe(sample(false, -4, at: 0)).0.bookTimeMs == 0)
+    }
+}

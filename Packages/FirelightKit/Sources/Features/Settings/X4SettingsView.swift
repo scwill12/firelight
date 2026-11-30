@@ -1,0 +1,76 @@
+import DesignSystem
+import SwiftUI
+
+/// Choosing an X4 Pro and saying how to reach it over Wi-Fi.
+struct X4SettingsView: View {
+    @Environment(AppEnvironment.self) private var environment
+    @State private var host = ""
+
+    private var x4: X4ReadAlongController { environment.x4 }
+
+    var body: some View {
+        Form {
+            readerSection
+            wifiSection
+        }
+        .navigationTitle(Text(L("X4 Pro")))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { host = x4.host }
+        .onDisappear { x4.radio.stopScan() }
+    }
+
+    private var readerSection: some View {
+        Section {
+            if let saved = x4.radio.saved {
+                LabeledContent(L("Paired"), value: saved.name)
+                Button(L("Forget this reader"), role: .destructive) { x4.radio.forget() }
+            } else {
+                Button {
+                    x4.radio.scan()
+                } label: {
+                    Label(L("Look for a reader"), systemImage: "dot.radiowaves.left.and.right")
+                }
+                ForEach(x4.radio.discovered) { reader in
+                    Button(reader.name) { x4.radio.pair(reader) }
+                }
+                if case .unavailable(let reason) = x4.radio.state {
+                    Text(reason == .notAllowed
+                         ? L("Allow Bluetooth for Firelight in Settings to find the reader.")
+                         : L("Turn Bluetooth on to find the reader."))
+                        .font(.footnote)
+                        .foregroundStyle(Palette.secondaryText)
+                }
+            }
+        } header: {
+            Text(L("Bluetooth"))
+        } footer: {
+            Text(L("On the reader, turn on Read Along in Settings and open a book. It shows up here while the book is open."))
+        }
+    }
+
+    private var wifiSection: some View {
+        Section {
+            TextField(L("Address"), text: $host)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .onSubmit { x4.host = host }
+            Button(L("Check connection")) {
+                x4.host = host
+                Task { await x4.checkReader() }
+            }
+            if let version = x4.checkedVersion {
+                Label(version.isEmpty ? L("Reader reachable") : L("Reader reachable, firmware \(version)"), systemImage: "checkmark.circle")
+                    .foregroundStyle(Palette.secondaryText)
+            } else if x4.hostCheckFailed {
+                Text(L("Can't reach the reader. Open File Transfer on it and join the same Wi-Fi network as this phone."))
+                    .font(.footnote)
+                    .foregroundStyle(Palette.destructive)
+            }
+        } header: {
+            Text(L("Wi-Fi"))
+        } footer: {
+            Text(L("Books are sent over Wi-Fi while the reader is in File Transfer. The default address is crosspoint.local; use the number the reader shows if that doesn't work."))
+        }
+    }
+}

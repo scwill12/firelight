@@ -86,7 +86,7 @@ let package = Package(
             name: "Features",
             dependencies: [
                 "ABSKit", "Persistence", "SyncEngine", "PlaybackKit",
-                "ReaderKit", "ConversionKit", "DownloadKit", "DesignSystem", "DemoKit", "LocalKit",
+                "ReaderKit", "ReadAlongKit", "ConversionKit", "DownloadKit", "DesignSystem", "DemoKit", "LocalKit",
             ],
             resources: [.process("Resources")]
         ),

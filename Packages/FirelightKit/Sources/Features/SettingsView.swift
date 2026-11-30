@@ -224,6 +224,16 @@ public struct SettingsView: View {
                 Label(L("Kindles"), systemImage: "paperplane")
             }
             NavigationLink {
+                X4SettingsView()
+            } label: {
+                LabeledContent {
+                    Text(environment.x4.radio.saved?.name ?? L("Not set up"))
+                        .foregroundStyle(Palette.secondaryText)
+                } label: {
+                    Label(L("X4 Pro reader"), systemImage: "e.square")
+                }
+            }
+            NavigationLink {
                 HardcoverSettingsView()
             } label: {
                 Label(L("Hardcover"), systemImage: "books.vertical.circle")

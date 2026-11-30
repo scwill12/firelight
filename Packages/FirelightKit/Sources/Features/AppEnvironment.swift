@@ -42,6 +42,9 @@ public final class AppEnvironment {
     public let reader: ReaderController
     /// Where the listener would be in the printed book.
     public let followAlong: FollowAlongController
+
+    /// Sending books to an X4 Pro and reading along on it.
+    public let x4: X4ReadAlongController
     /// The tip jar. Unlocks nothing.
     public let tipJar = TipJar()
     /// Podcast shows, episodes and the Up Next queue.
@@ -128,6 +131,7 @@ public final class AppEnvironment {
         DeviceLibraryRegistry.register(self.deviceLibrary)
         self.downloads = DownloadsController(session: session, persistence: persistence)
         self.followAlong = FollowAlongController()
+        self.x4 = X4ReadAlongController(player: self.player)
         self.lists = ListsController(client: { session.client() })
         self.podcasts = PodcastController(session: session, persistence: persistence)
 

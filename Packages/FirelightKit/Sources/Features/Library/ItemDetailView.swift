@@ -29,6 +29,7 @@ struct ItemDetailView: View {
     @State private var isPreparingSend = false
     @State private var sendNotice: SendNotice?
     @State private var isShowingFollowAlong = false
+    @State private var isShowingX4 = false
     @State private var isShowingAddToList = false
     @State private var isConfirmingRemoval = false
     @State private var shareFiles: StagedShare?
@@ -145,12 +146,18 @@ struct ItemDetailView: View {
             }
             Button(L("Continue where I left off")) { openReader(.resume, along: false) }
             Button(L("From the beginning")) { openReader(.beginning, along: false) }
+            if edition?.ebook != nil {
+                Button(L("On an X4 Pro reader")) { isShowingX4 = true }
+            }
             Button(L("Cancel"), role: .cancel) {}
         } message: {
             Text(L("Read along turns the page as the audiobook plays. Start where the audiobook is opens the ebook at the same place, and you can switch either way from the reader."))
         }
         .confirmationDialog(L("Send"), isPresented: $isChoosingSend, titleVisibility: .visible) {
             Button(L("The ebook")) { isShowingExport = true }
+            if edition?.ebook != nil {
+                Button(L("The ebook, to an X4 Pro")) { isShowingX4 = true }
+            }
             Button(L("The audiobook")) { Task { await send(audio: true, ebook: false) } }
             Button(L("Both")) { Task { await send(audio: true, ebook: true) } }
             Button(L("Cancel"), role: .cancel) {}
@@ -185,6 +192,9 @@ struct ItemDetailView: View {
                 let target = edition?.primary ?? item
                 AddToListSheet(itemID: target.id, libraryID: target.libraryID)
             }
+        }
+        .sheet(isPresented: $isShowingX4) {
+            if let edition { X4Sheet(edition: edition) }
         }
         .sheet(isPresented: $isShowingFollowAlong) {
             if let item {
