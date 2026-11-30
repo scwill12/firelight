@@ -189,6 +189,8 @@ targets:
       - package: FirelightKit
         product: ReaderKit
       - package: FirelightKit
+        product: ReadAlongKit
+      - package: FirelightKit
         product: DownloadKit
       - package: FirelightKit
         product: DesignSystem

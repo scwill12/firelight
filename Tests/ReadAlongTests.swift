@@ -1,0 +1,654 @@
+import Foundation
+import Testing
+@testable import ReadAlongKit
+
+// MARK: - Position
+
+@Suite("Text positions")
+struct TextPositionTests {
+    @Test("Order is by document, then by offset into it")
+    func ordering() {
+        #expect(TextPosition(spine: 1, offset: 900) < TextPosition(spine: 2, offset: 0))
+        #expect(TextPosition(spine: 2, offset: 4) < TextPosition(spine: 2, offset: 5))
+        #expect(!(TextPosition(spine: 2, offset: 5) < TextPosition(spine: 2, offset: 5)))
+    }
+
+    @Test("A position is six little-endian bytes")
+    func wire() {
+        var writer = ByteWriter()
+        TextPosition(spine: 0x0102, offset: 0x0A0B0C0D).write(to: &writer)
+        #expect(writer.bytes == [0x02, 0x01, 0x0D, 0x0C, 0x0B, 0x0A])
+
+        var reader = ByteReader(writer.bytes)
+        #expect(TextPosition.read(from: &reader) == TextPosition(spine: 0x0102, offset: 0x0A0B0C0D))
+        #expect(TextPosition.read(from: &reader) == nil)
+    }
+}
+
+// MARK: - Counting visible text
+
+@Suite("Counting visible text the way the device does")
+struct VisibleTextScannerTests {
+    private func scan(_ xhtml: String) -> VisibleTextScanner.Result {
+        VisibleTextScanner().scan(xhtml)
+    }
+
+    private func string(_ result: VisibleTextScanner.Result) -> String {
+        String(String.UnicodeScalarView(result.text))
+    }
+
+    @Test("Only the body counts")
+    func bodyOnly() {
+        let result = scan("<html><head><title>T</title><style>p{}</style></head><body><p>Hello</p></body></html>")
+        #expect(string(result) == "Hello")
+    }
+
+    @Test("Whitespace between tags counts, because the parser reports it")
+    func tagWhitespace() {
+        let result = scan("<body>\n  <p>Hi</p>\n</body>")
+        #expect(string(result) == "\n  Hi\n")
+        #expect(result.count == 6)
+    }
+
+    @Test("CRLF and a lone CR are one newline each")
+    func lineEndings() {
+        #expect(string(scan("<body><p>a\r\nb</p></body>")) == "a\nb")
+        #expect(string(scan("<body><p>a\rb</p></body>")) == "a\nb")
+        #expect(string(scan("<body><p>a\n\nb</p></body>")) == "a\n\nb")
+        #expect(string(scan("<body><p>a\r\r\nb</p></body>")) == "a\n\nb")
+    }
+
+    @Test("A named entity counts as its value, a numeric one as one code point")
+    func entities() {
+        #expect(string(scan("<body><p>a&amp;b</p></body>")) == "a&b")
+        #expect(string(scan("<body><p>a&#8212;b&#x2014;c</p></body>")) == "a—b—c")
+        #expect(scan("<body><p>x&nbsp;y</p></body>").count == 3)
+        #expect(scan("<body><p>&hellip;</p></body>").count == 1)
+    }
+
+    @Test("An entity the device does not know counts as its literal characters")
+    func unknownEntity() {
+        let result = scan("<body><p>a&bogus;b</p></body>")
+        #expect(string(result) == "a&bogus;b")
+        #expect(result.count == 9)
+    }
+
+    @Test("A stray ampersand is only an ampersand")
+    func strayAmpersand() {
+        #expect(string(scan("<body><p>fish & chips</p></body>")) == "fish & chips")
+    }
+
+    @Test("Script, style, title and ruby parentheses are not visible, and nested content stays hidden")
+    func hiddenElements() {
+        let result = scan("<body><p>a<script>var x = 1;<b>no</b></script>b<rp>(</rp>c</p></body>")
+        #expect(string(result) == "abc")
+    }
+
+    @Test("Comments, processing instructions and doctype add nothing")
+    func nonText() {
+        let result = scan("<?xml version=\"1.0\"?><!DOCTYPE html><html><body><!-- a > b --><p>x</p></body></html>")
+        #expect(string(result) == "x")
+    }
+
+    @Test("A > inside an attribute value does not end the tag")
+    func quotedAngle() {
+        #expect(string(scan("<body><p title=\"a>b\">hi</p></body>")) == "hi")
+    }
+
+    @Test("CDATA is text")
+    func cdata() {
+        #expect(string(scan("<body><p><![CDATA[a<b]]>c</p></body>")) == "a<bc")
+    }
+
+    @Test("Ids are recorded where their element begins")
+    func ids() {
+        let result = scan("<body><p id=\"one\">Hello </p><p id='two'>World</p><span class=\"x\" id=\"three\">!</span></body>")
+        #expect(result.idOffsets["one"] == 0)
+        #expect(result.idOffsets["two"] == 6)
+        #expect(result.idOffsets["three"] == 11)
+    }
+
+    @Test("Namespaced and upper-case tags are recognised")
+    func tagNames() {
+        let result = scan("<HTML><BODY><xhtml:p>a</xhtml:p><SCRIPT>no</SCRIPT></BODY></HTML>")
+        #expect(string(result) == "a")
+    }
+
+    @Test("Block boundaries mark where paragraphs begin and end")
+    func blocks() {
+        let result = scan("<body><p>One.</p><p>Two.</p></body>")
+        #expect(result.blockBoundaries == [0, 4, 8])
+    }
+
+    @Test("Invalid markup never traps")
+    func garbage() {
+        _ = scan("<body><p>unterminated")
+        _ = scan("<body><p attr=\"unterminated")
+        _ = scan("<!-- never closed")
+        _ = scan("<body>&#99999999999;&#xZZ;</body>")
+        _ = scan("")
+    }
+}
+
+// MARK: - Sentences
+
+@Suite("Finding sentences")
+struct SentenceSplitterTests {
+    private func starts(_ text: String, blocks: [UInt32] = [0]) -> [Int] {
+        let scalars = Array(text.unicodeScalars)
+        return SentenceSplitter.starts(in: scalars, blockBoundaries: blocks).map(Int.init)
+    }
+
+    @Test("Full stops, question marks and exclamation marks end a sentence")
+    func basic() {
+        #expect(starts("One. Two? Three! Four.") == [0, 5, 10, 17])
+    }
+
+    @Test("A closing quote belongs to the sentence it closes")
+    func quotes() {
+        #expect(starts("“Go.” He went.") == [0, 6])
+    }
+
+    @Test("Abbreviations and initials do not end a sentence")
+    func abbreviations() {
+        #expect(starts("Mr. Smith left. Dr. Who stayed.") == [0, 16])
+        #expect(starts("J. R. R. Tolkien wrote it. Fine.") == [0, 27])
+    }
+
+    @Test("A lower-case word after a full stop means it was not the end")
+    func lowercaseFollows() {
+        #expect(starts("It cost 3.50 dollars. Then more.") == [0, 22])
+        #expect(starts("He said so. then left.") == [0])
+    }
+
+    @Test("An ellipsis is one ending, and the sentence after it starts after it")
+    func ellipsis() {
+        #expect(starts("Wait... What?") == [0, 8])
+    }
+
+    @Test("A block boundary starts a sentence even without punctuation")
+    func blockBoundary() {
+        #expect(starts("Chapter One\nIt began.", blocks: [0, 12]) == [0, 12])
+    }
+
+    @Test("Leading and repeated whitespace is skipped")
+    func whitespace() {
+        #expect(starts("  \n One.   Two.") == [4, 11])
+        #expect(starts("") == [])
+        #expect(starts("   ") == [])
+    }
+}
+
+// MARK: - The alignment map
+
+private func makeMap(flags: AlignmentMap.Flags = [], duration: UInt32 = 100_000) throws -> AlignmentMap {
+    try AlignmentMap(
+        flags: flags,
+        durationMs: duration,
+        epubBytes: 123_456,
+        entries: [
+            .init(startMs: 0, position: .init(spine: 0, offset: 0)),
+            .init(startMs: 10_000, position: .init(spine: 0, offset: 1_000)),
+            .init(startMs: 30_000, position: .init(spine: 0, offset: 3_000)),
+            .init(startMs: 30_000, position: .init(spine: 1, offset: 0)),
+            .init(startMs: 50_000, position: .init(spine: 1, offset: 500)),
+        ]
+    )
+}
+
+@Suite("The alignment map")
+struct AlignmentMapTests {
+    @Test("Out-of-order entries are refused")
+    func sorted() {
+        #expect(throws: AlignmentMap.Failure.notSorted(index: 1)) {
+            try AlignmentMap(durationMs: 10, epubBytes: 1, entries: [
+                .init(startMs: 5, position: .init(spine: 0, offset: 0)),
+                .init(startMs: 4, position: .init(spine: 0, offset: 10)),
+            ])
+        }
+        #expect(throws: AlignmentMap.Failure.notSorted(index: 1)) {
+            try AlignmentMap(durationMs: 10, epubBytes: 1, entries: [
+                .init(startMs: 5, position: .init(spine: 0, offset: 10)),
+                .init(startMs: 6, position: .init(spine: 0, offset: 9)),
+            ])
+        }
+    }
+
+    // These vectors are repeated, number for number, by the firmware's tests.
+    @Test("Time to position, interpolating inside a document")
+    func positionAtTime() throws {
+        let map = try makeMap()
+        #expect(map.position(atMs: 0) == .init(spine: 0, offset: 0))
+        #expect(map.position(atMs: 5_000) == .init(spine: 0, offset: 500))
+        #expect(map.position(atMs: 10_000) == .init(spine: 0, offset: 1_000))
+        #expect(map.position(atMs: 20_000) == .init(spine: 0, offset: 2_000))
+        #expect(map.position(atMs: 29_999) == .init(spine: 0, offset: 2_999))
+        #expect(map.position(atMs: 40_000) == .init(spine: 1, offset: 250))
+        #expect(map.position(atMs: 50_000) == .init(spine: 1, offset: 500))
+        #expect(map.position(atMs: 99_000) == .init(spine: 1, offset: 500))
+    }
+
+    @Test("Time rounds down, never ahead of the narration")
+    func rounding() throws {
+        let map = try AlignmentMap(durationMs: 10, epubBytes: 1, entries: [
+            .init(startMs: 0, position: .init(spine: 0, offset: 0)),
+            .init(startMs: 3, position: .init(spine: 0, offset: 10)),
+        ])
+        #expect(map.position(atMs: 1) == .init(spine: 0, offset: 3))
+        #expect(map.position(atMs: 2) == .init(spine: 0, offset: 6))
+    }
+
+    @Test("Position to time is the inverse")
+    func timeAtPosition() throws {
+        let map = try makeMap()
+        #expect(map.time(at: .init(spine: 0, offset: 0)) == 0)
+        #expect(map.time(at: .init(spine: 0, offset: 500)) == 5_000)
+        #expect(map.time(at: .init(spine: 0, offset: 2_000)) == 20_000)
+        #expect(map.time(at: .init(spine: 1, offset: 0)) == 30_000)
+        #expect(map.time(at: .init(spine: 1, offset: 250)) == 40_000)
+        #expect(map.time(at: .init(spine: 1, offset: 9_999)) == 50_000)
+        #expect(map.time(at: .init(spine: 0, offset: 0)) == 0)
+    }
+
+    @Test("A boundary between documents has no interpolation across it")
+    func acrossDocuments() throws {
+        let map = try makeMap()
+        // Between the last sentence of document 0 and the first of document 1 the
+        // text jumps; the answer is the earlier sentence until the later begins.
+        #expect(map.position(atMs: 30_000) == .init(spine: 1, offset: 0))
+    }
+
+    @Test("An empty map answers nothing")
+    func empty() throws {
+        let map = try AlignmentMap(durationMs: 10, epubBytes: 1, entries: [])
+        #expect(map.position(atMs: 5) == nil)
+        #expect(map.time(at: .start) == nil)
+    }
+
+    @Test("Round trip through bytes")
+    func roundTrip() throws {
+        let map = try makeMap(flags: .estimated)
+        let decoded = try AlignmentMap(decoding: map.encoded())
+        #expect(decoded == map)
+        #expect(decoded.flags.contains(.estimated))
+    }
+
+    @Test("The byte layout is fixed")
+    func layout() throws {
+        let map = try AlignmentMap(flags: .estimated, durationMs: 0x01020304, epubBytes: 7, entries: [
+            .init(startMs: 1, position: .init(spine: 2, offset: 3)),
+        ])
+        let bytes = [UInt8](map.encoded())
+        #expect(bytes.count == 24 + 12 + 4)
+        #expect(Array(bytes[0..<8]) == [0x46, 0x4C, 0x41, 0x4C, 1, 1, 0, 0])
+        #expect(Array(bytes[8..<12]) == [1, 0, 0, 0])
+        #expect(Array(bytes[12..<16]) == [4, 3, 2, 1])
+        #expect(Array(bytes[16..<20]) == [7, 0, 0, 0])
+        #expect(Array(bytes[24..<36]) == [1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0])
+    }
+
+    @Test("CRC-32 matches the standard check value")
+    func crc() {
+        #expect(CRC32.checksum(Array("123456789".utf8)) == 0xCBF4_3926)
+    }
+
+    @Test("Damaged files are refused with a reason")
+    func damaged() throws {
+        let good = try makeMap().encoded()
+
+        var flipped = good
+        flipped[30] ^= 0x40
+        #expect(throws: AlignmentMap.Failure.badChecksum) { try AlignmentMap(decoding: flipped) }
+
+        #expect(throws: AlignmentMap.Failure.truncated) { try AlignmentMap(decoding: good.dropLast(5)) }
+        #expect(throws: AlignmentMap.Failure.tooShort) { try AlignmentMap(decoding: good.prefix(10)) }
+
+        var badMagic = good
+        badMagic[0] = 0x58
+        #expect(throws: AlignmentMap.Failure.badMagic) { try AlignmentMap(decoding: badMagic) }
+
+        var future = good
+        future[4] = 9
+        #expect(throws: AlignmentMap.Failure.unsupportedVersion(9)) { try AlignmentMap(decoding: future) }
+    }
+
+    @Test("A count that would overflow is refused rather than trapping")
+    func hugeCount() throws {
+        var bytes = [UInt8](try makeMap().encoded())
+        bytes.replaceSubrange(8..<12, with: [0xFF, 0xFF, 0xFF, 0xFF])
+        #expect(throws: AlignmentMap.Failure.truncated) { try AlignmentMap(decoding: Data(bytes)) }
+    }
+}
+
+// MARK: - Building
+
+@Suite("Building a map")
+struct AlignmentBuilderTests {
+    private func document(_ spine: UInt16, _ xhtml: String) -> AlignmentBuilder.Document {
+        .init(spine: spine, text: VisibleTextScanner().scan(xhtml))
+    }
+
+    @Test("Sentences are spread over the audio in proportion to their text")
+    func proportional() throws {
+        let documents = [
+            document(0, "<body><p>Aaaa aaaa.</p><p>Bbbb bbbb.</p></body>"),
+            document(1, "<body><p>Cccc cccc.</p><p>Dddd dddd.</p></body>"),
+        ]
+        let map = try AlignmentBuilder.estimated(documents: documents, durationMs: 40_000, epubBytes: 9)
+        #expect(map.flags.contains(.estimated))
+        #expect(map.entries.map(\.position) == [
+            .init(spine: 0, offset: 0), .init(spine: 0, offset: 10),
+            .init(spine: 1, offset: 0), .init(spine: 1, offset: 10),
+        ])
+        #expect(map.entries.map(\.startMs) == [0, 10_000, 20_000, 30_000])
+    }
+
+    @Test("A window leaves the foreword and the credits unaligned")
+    func window() throws {
+        let documents = [document(0, "<body><p>One two.</p><p>Three four.</p></body>")]
+        let map = try AlignmentBuilder.estimated(
+            documents: documents, durationMs: 100_000, epubBytes: 1, window: (0.1, 0.9)
+        )
+        #expect(map.entries.first?.startMs == 10_000)
+        #expect((map.entries.last?.startMs ?? 0) < 90_000)
+    }
+
+    @Test("Anchors pin the line where text and audio are known to meet")
+    func anchors() throws {
+        let documents = [
+            document(0, "<body><p>Aaaa aaaa.</p></body>"),
+            document(1, "<body><p>Bbbb bbbb.</p></body>"),
+            document(2, "<body><p>Cccc cccc.</p></body>"),
+        ]
+        // Without anchors chapter two would start a third of the way in.
+        let anchor = AlignmentBuilder.Anchor(position: .init(spine: 1, offset: 0), timeMs: 60_000)
+        let map = try AlignmentBuilder.estimated(
+            documents: documents, durationMs: 90_000, epubBytes: 1, anchors: [anchor]
+        )
+        #expect(map.entries.map(\.startMs) == [0, 60_000, 75_000])
+    }
+
+    @Test("Anchors that run backwards are refused")
+    func badAnchors() {
+        let documents = [document(0, "<body><p>One two.</p></body>"), document(1, "<body><p>Three.</p></body>")]
+        let anchor = AlignmentBuilder.Anchor(position: .init(spine: 1, offset: 0), timeMs: 200_000)
+        #expect(throws: AlignmentBuilder.Failure.anchorsOutOfOrder) {
+            try AlignmentBuilder.estimated(documents: documents, durationMs: 100_000, epubBytes: 1, anchors: [anchor])
+        }
+    }
+
+    @Test("A book with no text, or no duration, is not mappable")
+    func unmappable() {
+        #expect(throws: AlignmentBuilder.Failure.noText) {
+            try AlignmentBuilder.estimated(documents: [document(0, "<body></body>")], durationMs: 10, epubBytes: 1)
+        }
+        #expect(throws: AlignmentBuilder.Failure.noDuration) {
+            try AlignmentBuilder.estimated(documents: [document(0, "<body><p>Hi.</p></body>")], durationMs: 0, epubBytes: 1)
+        }
+    }
+
+    @Test("Documents with no text contribute nothing and keep their numbers")
+    func emptyDocuments() throws {
+        let documents = [
+            document(0, "<body><img src=\"cover.jpg\"/></body>"),
+            document(1, "<body><p>Real text.</p></body>"),
+        ]
+        let map = try AlignmentBuilder.estimated(documents: documents, durationMs: 10_000, epubBytes: 1)
+        #expect(map.entries.map(\.position) == [.init(spine: 1, offset: 0)])
+    }
+
+    @Test("Measured fragments land on the offset of their element")
+    func measured() throws {
+        let documents = [document(0, "<body><p id=\"s1\">One. </p><p id=\"s2\">Two.</p></body>")]
+        let map = try AlignmentBuilder.measured(
+            fragments: [
+                .init(spine: 0, textID: "s2", startMs: 4_000),
+                .init(spine: 0, textID: "s1", startMs: 0),
+                .init(spine: 0, textID: "missing", startMs: 9_000),
+            ],
+            documents: documents, durationMs: 10_000, epubBytes: 1
+        )
+        #expect(!map.flags.contains(.estimated))
+        #expect(map.entries == [
+            .init(startMs: 0, position: .init(spine: 0, offset: 0)),
+            .init(startMs: 4_000, position: .init(spine: 0, offset: 5)),
+        ])
+    }
+
+    @Test("A measured map with nothing placeable is refused")
+    func measuredEmpty() {
+        #expect(throws: AlignmentBuilder.Failure.noText) {
+            try AlignmentBuilder.measured(fragments: [.init(spine: 0, textID: "x", startMs: 0)],
+                                          documents: [], durationMs: 1, epubBytes: 1)
+        }
+    }
+
+    @Test("A built map survives the file format")
+    func endToEnd() throws {
+        let documents = [document(0, "<body><p>One. Two. Three.</p></body>")]
+        let map = try AlignmentBuilder.estimated(documents: documents, durationMs: 9_000, epubBytes: 1)
+        #expect(try AlignmentMap(decoding: map.encoded()) == map)
+    }
+}
+
+// MARK: - Messages
+
+@Suite("The wire protocol")
+struct ReadAlongMessageTests {
+    private let state = PlaybackState(audioMs: 0x0001_0203, position: .init(spine: 5, offset: 70_000), rate: 1.25)
+
+    @Test("Play is fourteen bytes, little-endian")
+    func playBytes() {
+        let bytes = [UInt8](PhoneMessage.play(state).encoded(seq: 9))
+        #expect(bytes == [0x10, 9, 0x03, 0x02, 0x01, 0x00, 5, 0, 0x70, 0x11, 0x01, 0x00, 125, 0])
+    }
+
+    @Test("Every phone message round-trips and fits in twenty bytes")
+    func roundTrips() {
+        let messages: [PhoneMessage] = [
+            .hello(epubBytes: 4_321_000), .play(state), .pause(state), .seek(state), .heartbeat(state), .bye,
+        ]
+        for (index, message) in messages.enumerated() {
+            let data = message.encoded(seq: UInt8(index))
+            #expect(data.count <= 20)
+            let decoded = PhoneMessage.decode(data)
+            #expect(decoded?.seq == UInt8(index))
+            #expect(decoded?.message == message)
+        }
+    }
+
+    @Test("Rates are quantised to hundredths and clamped")
+    func rates() {
+        let slow = PlaybackState(audioMs: 0, position: .start, rate: 0.5)
+        let odd = PlaybackState(audioMs: 0, position: .start, rate: 1.754)
+        let wild = PlaybackState(audioMs: 0, position: .start, rate: 99)
+        #expect(PhoneMessage.decode(PhoneMessage.play(slow).encoded(seq: 0))?.message == .play(slow))
+        #expect(PhoneMessage.decode(PhoneMessage.play(odd).encoded(seq: 0))?.message
+            == .play(PlaybackState(audioMs: 0, position: .start, rate: 1.75)))
+        #expect(PhoneMessage.decode(PhoneMessage.play(wild).encoded(seq: 0))?.message
+            == .play(PlaybackState(audioMs: 0, position: .start, rate: 10)))
+    }
+
+    @Test("Garbage decodes to nothing")
+    func garbage() {
+        #expect(PhoneMessage.decode(Data()) == nil)
+        #expect(PhoneMessage.decode(Data([0x10])) == nil)
+        #expect(PhoneMessage.decode(Data([0x10, 0, 1, 2])) == nil)
+        #expect(PhoneMessage.decode(Data([0xEE, 0])) == nil)
+        #expect(DeviceMessage.decode(Data()) == nil)
+        #expect(DeviceMessage.decode(Data([0x80, 0, 0])) == nil)
+        #expect(DeviceMessage.decode(Data([0x42])) == nil)
+    }
+
+    @Test("Device messages round-trip")
+    func device() {
+        let position = DeviceMessage.position(.init(spine: 3, offset: 1_234), reason: .tap)
+        #expect(DeviceMessage.decode(position.encoded(seq: 4)) == position)
+        #expect(position.encoded(seq: 4).count == 9)
+
+        let status = DeviceMessage.status(.init(flags: [.mapLoaded, .bookMatches], batteryPercent: 64))
+        #expect(DeviceMessage.decode(status.encoded(seq: 0)) == status)
+        let unknown = DeviceMessage.status(.init(flags: [], batteryPercent: nil))
+        #expect(DeviceMessage.decode(unknown.encoded(seq: 0)) == unknown)
+    }
+
+    @Test("The service and characteristics are distinct")
+    func uuids() {
+        let all = [ReadAlongGATT.service, ReadAlongGATT.command, ReadAlongGATT.event]
+        #expect(Set(all).count == 3)
+        for uuid in all { #expect(UUID(uuidString: uuid) != nil) }
+    }
+}
+
+// MARK: - The session
+
+@Suite("The phone's read-along session")
+struct ReadAlongSessionTests {
+    private func session(map: AlignmentMap? = nil) throws -> ReadAlongSession {
+        ReadAlongSession(map: try map ?? makeMap(), epubBytes: 55)
+    }
+
+    private func sent(_ actions: [ReadAlongSession.Action]) -> [PhoneMessage] {
+        actions.compactMap { if case .send(let message) = $0 { message } else { nil } }
+    }
+
+    private func playing(at ms: UInt32, rate: Double = 1) -> ReadAlongSession.Player {
+        .init(isPlaying: true, bookTimeMs: ms, rate: rate)
+    }
+
+    @Test("Nothing is sent until the link is up")
+    func silentWhileDisconnected() throws {
+        var session = try session()
+        #expect(session.handle(.player(playing(at: 0), .started), now: 0).isEmpty)
+        #expect(session.handle(.tick, now: 5_000).isEmpty)
+    }
+
+    @Test("Connecting says hello, then where things stand")
+    func connect() throws {
+        var session = try session()
+        _ = session.handle(.player(playing(at: 5_000, rate: 1.5), .started), now: 0)
+        let messages = sent(session.handle(.link(.ready), now: 100))
+        #expect(messages.count == 2)
+        #expect(messages.first == .hello(epubBytes: 55))
+        #expect(messages.last == .play(.init(audioMs: 5_000, position: .init(spine: 0, offset: 500), rate: 1.5)))
+    }
+
+    @Test("Connecting with the book paused sends the position without starting the clock")
+    func connectPaused() throws {
+        var session = try session()
+        _ = session.handle(.player(.init(isPlaying: false, bookTimeMs: 20_000, rate: 1), .paused), now: 0)
+        let messages = sent(session.handle(.link(.ready), now: 0))
+        #expect(messages.last == .pause(.init(audioMs: 20_000, position: .init(spine: 0, offset: 2_000), rate: 1)))
+    }
+
+    @Test("Play, pause, seek and rate changes go out at once, with the rate")
+    func immediate() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+
+        let play = sent(session.handle(.player(playing(at: 10_000, rate: 1.25), .started), now: 10))
+        #expect(play == [.play(.init(audioMs: 10_000, position: .init(spine: 0, offset: 1_000), rate: 1.25))])
+
+        let rate = sent(session.handle(.player(playing(at: 12_000, rate: 1.75), .rateChanged), now: 20))
+        #expect(rate == [.seek(.init(audioMs: 12_000, position: .init(spine: 0, offset: 1_200), rate: 1.75))])
+
+        let seek = sent(session.handle(.player(playing(at: 30_000, rate: 1.75), .seeked), now: 30))
+        #expect(seek == [.seek(.init(audioMs: 30_000, position: .init(spine: 1, offset: 0), rate: 1.75))])
+
+        let pause = sent(session.handle(
+            .player(.init(isPlaying: false, bookTimeMs: 31_000, rate: 1.75), .paused), now: 40
+        ))
+        #expect(pause == [.pause(.init(audioMs: 31_000, position: .init(spine: 1, offset: 25), rate: 1.75))])
+    }
+
+    @Test("A seek while paused stays a pause, so the device does not start")
+    func seekWhilePaused() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        let messages = sent(session.handle(
+            .player(.init(isPlaying: false, bookTimeMs: 20_000, rate: 1), .seeked), now: 1
+        ))
+        #expect(messages == [.pause(.init(audioMs: 20_000, position: .init(spine: 0, offset: 2_000), rate: 1))])
+    }
+
+    @Test("Heartbeats come every interval while playing, and not while paused")
+    func heartbeats() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(playing(at: 0), .started), now: 0)
+
+        #expect(session.handle(.tick, now: 1_000).isEmpty)
+        #expect(sent(session.handle(.player(playing(at: 1_500), .progress), now: 1_500)).count == 1)
+        #expect(session.handle(.tick, now: 2_000).isEmpty)
+        #expect(sent(session.handle(.tick, now: 3_000)).count == 1)
+
+        _ = session.handle(.player(.init(isPlaying: false, bookTimeMs: 3_000, rate: 1), .paused), now: 3_100)
+        #expect(session.handle(.tick, now: 10_000).isEmpty)
+    }
+
+    @Test("Any message restarts the heartbeat timer")
+    func heartbeatReset() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(playing(at: 0), .started), now: 1_400)
+        #expect(session.handle(.tick, now: 2_000).isEmpty)
+        #expect(sent(session.handle(.tick, now: 2_900)).count == 1)
+    }
+
+    @Test("A dropped link goes quiet, and the return repeats the state")
+    func reconnect() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(playing(at: 40_000), .started), now: 0)
+        _ = session.handle(.link(.disconnected), now: 1_000)
+        #expect(session.handle(.tick, now: 9_000).isEmpty)
+        #expect(session.handle(.player(playing(at: 49_000), .progress), now: 9_000).isEmpty)
+
+        let messages = sent(session.handle(.link(.ready), now: 10_000))
+        #expect(messages.first == .hello(epubBytes: 55))
+        #expect(messages.last == .play(.init(audioMs: 49_000, position: .init(spine: 1, offset: 475), rate: 1)))
+    }
+
+    @Test("A page turned on the device seeks the audio to that text")
+    func devicePosition() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        let actions = session.handle(.device(.position(.init(spine: 0, offset: 2_000), reason: .pageTurn)), now: 5)
+        #expect(actions == [.seekAudio(toMs: 20_000)])
+    }
+
+    @Test("Without a map, a device position cannot be acted on and says so")
+    func noMap() throws {
+        var session = ReadAlongSession(map: nil, epubBytes: 1)
+        _ = session.handle(.link(.ready), now: 0)
+        let actions = session.handle(.device(.position(.init(spine: 0, offset: 5), reason: .tap)), now: 0)
+        #expect(actions == [.notice(.noMap)])
+        #expect(sent(session.handle(.player(playing(at: 0), .started), now: 1)).isEmpty)
+    }
+
+    @Test("A map that arrives later is used from then on")
+    func lateMap() throws {
+        var session = ReadAlongSession(map: nil, epubBytes: 1)
+        _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.map(try makeMap()), now: 0)
+        #expect(sent(session.handle(.player(playing(at: 10_000), .started), now: 1)).count == 1)
+    }
+
+    @Test("A device that has not been greeted is ignored")
+    func unannounced() throws {
+        var session = try session()
+        #expect(session.handle(.device(.position(.init(spine: 0, offset: 5), reason: .tap)), now: 0).isEmpty)
+    }
+
+    @Test("A status that says the book is wrong is surfaced")
+    func mismatch() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        let status = DeviceStatus(flags: [.mapLoaded], batteryPercent: 80)
+        let actions = session.handle(.device(.status(status)), now: 1)
+        #expect(actions.contains(.notice(.bookMismatch)))
+        #expect(session.deviceStatus == status)
+        _ = session.handle(.link(.disconnected), now: 2)
+        #expect(session.deviceStatus == nil)
+    }
+}

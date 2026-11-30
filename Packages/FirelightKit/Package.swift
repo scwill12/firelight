@@ -16,6 +16,7 @@ let package = Package(
         .library(name: "SyncEngine", targets: ["SyncEngine"]),
         .library(name: "PlaybackKit", targets: ["PlaybackKit"]),
         .library(name: "ReaderKit", targets: ["ReaderKit"]),
+        .library(name: "ReadAlongKit", targets: ["ReadAlongKit"]),
         .library(name: "ConversionKit", targets: ["ConversionKit"]),
         .library(name: "DownloadKit", targets: ["DownloadKit"]),
         .library(name: "DesignSystem", targets: ["DesignSystem"]),
@@ -66,6 +67,10 @@ let package = Package(
                 .product(name: "Unrar", package: "Unrar.swift"),
             ]
         ),
+        // Read-along on an e-ink companion: the position address, the alignment
+        // map, the wire protocol and the sync rules. Foundation only, so it can
+        // be tested without a device and reused without the rest of the app.
+        .target(name: "ReadAlongKit"),
         .target(name: "ConversionKit", dependencies: ["ABSKit"], resources: [.process("Resources")]),
         .target(name: "DownloadKit", dependencies: ["ABSKit", "Persistence"]),
         .target(

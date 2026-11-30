@@ -1,0 +1,188 @@
+import Foundation
+
+/// What the player is doing, as the X4 Pro needs to hear it.
+public struct PlaybackState: Sendable, Equatable {
+    /// Book time, in milliseconds, at the moment the message was made.
+    public var audioMs: UInt32
+    /// Where the text is at that moment, from the alignment map.
+    public var position: TextPosition
+    /// Playback rate, quantised to hundredths on the wire.
+    public var rate: Double
+
+    public init(audioMs: UInt32, position: TextPosition, rate: Double) {
+        self.audioMs = audioMs
+        self.position = position
+        self.rate = rate
+    }
+
+    /// Rate as sent: hundredths, clamped to what a player allows.
+    var rateCentis: UInt16 { UInt16(min(max((rate * 100).rounded(), 25), 1000)) }
+}
+
+/// Phone to device, written to the command characteristic (write without response).
+///
+/// Every message fits in 20 bytes, the default ATT payload, so none depends on
+/// a larger MTU having been negotiated.
+public enum PhoneMessage: Sendable, Equatable {
+    /// First message of a session: who is talking and which book it is about.
+    case hello(epubBytes: UInt32)
+    case play(PlaybackState)
+    case pause(PlaybackState)
+    case seek(PlaybackState)
+    case heartbeat(PlaybackState)
+    case bye
+
+    public static let protocolVersion: UInt8 = 1
+
+    enum Code {
+        static let hello: UInt8 = 0x01
+        static let play: UInt8 = 0x10
+        static let pause: UInt8 = 0x11
+        static let seek: UInt8 = 0x12
+        static let heartbeat: UInt8 = 0x13
+        static let bye: UInt8 = 0x1F
+    }
+
+    /// `seq` counts messages from the phone, wrapping at 256; the device uses
+    /// it to drop a message that arrives behind a newer one.
+    public func encoded(seq: UInt8) -> Data {
+        var writer = ByteWriter(capacity: 14)
+        switch self {
+        case .hello(let epubBytes):
+            writer.u8(Code.hello)
+            writer.u8(seq)
+            writer.u8(Self.protocolVersion)
+            writer.u32(epubBytes)
+        case .play(let state): Self.write(Code.play, seq, state, to: &writer)
+        case .pause(let state): Self.write(Code.pause, seq, state, to: &writer)
+        case .seek(let state): Self.write(Code.seek, seq, state, to: &writer)
+        case .heartbeat(let state): Self.write(Code.heartbeat, seq, state, to: &writer)
+        case .bye:
+            writer.u8(Code.bye)
+            writer.u8(seq)
+        }
+        return Data(writer.bytes)
+    }
+
+    private static func write(_ code: UInt8, _ seq: UInt8, _ state: PlaybackState, to writer: inout ByteWriter) {
+        writer.u8(code)
+        writer.u8(seq)
+        writer.u32(state.audioMs)
+        state.position.write(to: &writer)
+        writer.u16(state.rateCentis)
+    }
+
+    /// Reads a message back. The phone never receives these, so this exists
+    /// for tests and for tools that watch the link.
+    public static func decode(_ data: Data) -> (seq: UInt8, message: PhoneMessage)? {
+        var reader = ByteReader([UInt8](data))
+        guard let code = reader.u8(), let seq = reader.u8() else { return nil }
+        func state() -> PlaybackState? {
+            guard let audio = reader.u32(), let position = TextPosition.read(from: &reader),
+                  let centis = reader.u16() else { return nil }
+            return PlaybackState(audioMs: audio, position: position, rate: Double(centis) / 100)
+        }
+        switch code {
+        case Code.hello:
+            guard let version = reader.u8(), version == protocolVersion, let bytes = reader.u32() else { return nil }
+            return (seq, .hello(epubBytes: bytes))
+        case Code.play: return state().map { (seq, .play($0)) }
+        case Code.pause: return state().map { (seq, .pause($0)) }
+        case Code.seek: return state().map { (seq, .seek($0)) }
+        case Code.heartbeat: return state().map { (seq, .heartbeat($0)) }
+        case Code.bye: return (seq, .bye)
+        default: return nil
+        }
+    }
+}
+
+/// What the X4 Pro reports about itself.
+public struct DeviceStatus: Sendable, Equatable {
+    public struct Flags: OptionSet, Sendable, Equatable {
+        public let rawValue: UInt8
+        public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+        /// The alignment map for the open book loaded and passed its checks.
+        public static let mapLoaded = Flags(rawValue: 1 << 0)
+        /// The book open on the device is the one the phone named.
+        public static let bookMatches = Flags(rawValue: 1 << 1)
+        /// The device is turning pages by itself.
+        public static let following = Flags(rawValue: 1 << 2)
+        /// The link dropped and the device stopped guessing; it shows a marker.
+        public static let frozen = Flags(rawValue: 1 << 3)
+    }
+
+    public var flags: Flags
+    /// 0...100, or nil when the device does not know.
+    public var batteryPercent: Int?
+
+    public init(flags: Flags, batteryPercent: Int?) {
+        self.flags = flags
+        self.batteryPercent = batteryPercent
+    }
+}
+
+/// Device to phone, notified on the event characteristic.
+public enum DeviceMessage: Sendable, Equatable {
+    public enum Reason: UInt8, Sendable {
+        /// The reader turned the page with a button.
+        case pageTurn = 0
+        /// The reader tapped a sentence.
+        case tap = 1
+    }
+
+    case status(DeviceStatus)
+    case position(TextPosition, reason: Reason)
+
+    enum Code {
+        static let position: UInt8 = 0x80
+        static let status: UInt8 = 0x81
+    }
+
+    public static func decode(_ data: Data) -> DeviceMessage? {
+        var reader = ByteReader([UInt8](data))
+        guard let code = reader.u8() else { return nil }
+        switch code {
+        case Code.position:
+            guard reader.u8() != nil, let reason = reader.u8(),
+                  let position = TextPosition.read(from: &reader) else { return nil }
+            return .position(position, reason: Reason(rawValue: reason) ?? .pageTurn)
+        case Code.status:
+            guard let version = reader.u8(), version == PhoneMessage.protocolVersion,
+                  let flags = reader.u8(), let battery = reader.u8() else { return nil }
+            return .status(DeviceStatus(
+                flags: DeviceStatus.Flags(rawValue: flags),
+                batteryPercent: battery <= 100 ? Int(battery) : nil
+            ))
+        default:
+            return nil
+        }
+    }
+
+    /// The device's side of the wire, for tests and a simulated device.
+    public func encoded(seq: UInt8) -> Data {
+        var writer = ByteWriter(capacity: 9)
+        switch self {
+        case .position(let position, let reason):
+            writer.u8(Code.position)
+            writer.u8(seq)
+            writer.u8(reason.rawValue)
+            position.write(to: &writer)
+        case .status(let status):
+            writer.u8(Code.status)
+            writer.u8(PhoneMessage.protocolVersion)
+            writer.u8(status.flags.rawValue)
+            writer.u8(UInt8(status.batteryPercent.map { min(max($0, 0), 100) } ?? 255))
+        }
+        return Data(writer.bytes)
+    }
+}
+
+/// The service and characteristics the X4 Pro advertises.
+public enum ReadAlongGATT {
+    public static let service = "A4C8E80B-333A-48AE-AD83-328A72EF517C"
+    /// Phone to device, write without response.
+    public static let command = "A4C8E80B-333A-48AE-AD83-328A72EF517D"
+    /// Device to phone, notify.
+    public static let event = "A4C8E80B-333A-48AE-AD83-328A72EF517E"
+}
