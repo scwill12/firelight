@@ -26,6 +26,12 @@ public struct VisibleTextScanner: Sendable {
         public var blockBoundaries: [UInt32]
 
         public var count: UInt32 { UInt32(text.count) }
+
+        public init(text: [Unicode.Scalar], idOffsets: [String: UInt32], blockBoundaries: [UInt32]) {
+            self.text = text
+            self.idOffsets = idOffsets
+            self.blockBoundaries = blockBoundaries
+        }
     }
 
     private static let nonVisible: Set<String> = ["head", "style", "script", "title", "rp"]

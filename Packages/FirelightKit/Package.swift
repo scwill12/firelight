@@ -60,6 +60,7 @@ let package = Package(
                 "ABSKit",
                 "SyncEngine",
                 "DesignSystem",
+                "ReadAlongKit",
                 .product(name: "ReadiumShared", package: "swift-toolkit"),
                 .product(name: "ReadiumStreamer", package: "swift-toolkit"),
                 .product(name: "ReadiumNavigator", package: "swift-toolkit"),
