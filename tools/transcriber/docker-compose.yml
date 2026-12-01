@@ -1,0 +1,23 @@
+# Secrets come from a .env file beside this one (git-ignored), never from this file:
+#   API_TOKEN=...   ABS_TOKEN=...   ABS_URL=http://192.168.1.10:13378
+services:
+  transcriber:
+    build: .
+    image: firelight-transcriber:latest
+    container_name: firelight-transcriber
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data:/data
+    environment:
+      ABS_URL: ${ABS_URL:?set ABS_URL in .env}
+      ABS_TOKEN: ${ABS_TOKEN:?set ABS_TOKEN in .env}
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+      MODEL: ${MODEL:-small}
+      CPU_THREADS: ${CPU_THREADS:-4}
+      BEAM_SIZE: ${BEAM_SIZE:-1}
+      LANGUAGE: ${LANGUAGE:-}
+      BACKEND: ${BACKEND:-local}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-whisper-large-v3-turbo}

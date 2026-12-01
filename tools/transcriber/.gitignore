@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+# Transcripts, jobs and downloaded models when run outside Docker.
+data/
+# Holds API_TOKEN, ABS_TOKEN and GROQ_API_KEY for docker compose. Never commit it.
+.env

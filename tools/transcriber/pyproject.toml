@@ -1,0 +1,18 @@
+[project]
+name = "firelight-transcriber"
+version = "1.0.0"
+description = "Transcribes Audiobookshelf books with Whisper for Firelight's read-along."
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "smoke: runs a real Whisper model end to end; opt in with TRANSCRIBER_SMOKE=1",
+]

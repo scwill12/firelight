@@ -1,0 +1,9 @@
+# Runtime. Versions are the ones the test suite and smoke test ran against.
+faster-whisper==1.2.1
+# faster-whisper 1.2.1 calls av.open(metadata_errors=...), which PyAV 19 removed.
+# 18.0.0 is the newest that works; do not loosen this without rerunning the smoke test.
+av==18.0.0
+ctranslate2==4.9.1
+onnxruntime==1.32.0
+tokenizers==0.23.3
+huggingface-hub==2.5.0
