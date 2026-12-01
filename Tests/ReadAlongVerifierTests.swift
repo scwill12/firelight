@@ -353,3 +353,129 @@ struct TranscriptSlicerTests {
         #expect(!output.map.flags.contains(.estimated))
     }
 }
+
+// MARK: - The transcription server's client
+
+/// Answers by host name, so tests running side by side cannot see each other's stubs.
+private final class StubServerProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handlers: [String: @Sendable (URLRequest) -> (Int, String)] = [:]
+    nonisolated(unsafe) static var seen: [String: [URLRequest]] = [:]
+    private static let lock = NSLock()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let host = request.url?.host ?? ""
+        Self.lock.lock()
+        Self.seen[host, default: []].append(request)
+        let handler = Self.handlers[host]
+        Self.lock.unlock()
+        let (status, body) = handler?(request) ?? (500, "")
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubServerProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func requests(for host: String) -> [URLRequest] {
+        lock.lock(); defer { lock.unlock() }
+        return seen[host] ?? []
+    }
+}
+
+@Suite("The transcription server")
+struct TranscriberClientTests {
+    private func client(_ host: String, path: String = "") throws -> TranscriberClient {
+        try TranscriberClient(address: "http://\(host):8787\(path)", token: "secret", session: StubServerProtocol.session())
+    }
+
+    @Test func addressesMustBePlainHTTP() {
+        for bad in ["", "ftp://x", "http://", "http://user:pw@host", "http://host/?token=abc", "host:8787"] {
+            #expect(throws: TranscriberClient.Failure.self) {
+                _ = try TranscriberClient(address: bad, token: "t")
+            }
+        }
+        #expect(throws: Never.self) { _ = try TranscriberClient(address: "http://192.168.1.10:8787/sub", token: "t") }
+    }
+
+    @Test func aTranscriptDecodesToBookTimeWords() async throws {
+        StubServerProtocol.handlers["t1.test"] = { _ in
+            (200, #"{"version":1,"mode":"sampled","words":[["Hello",1200],["world",1700]],"windows":[[1000,20000],[150000,20000]]}"#)
+        }
+        let transcript = try #require(try await client("t1.test").transcript(itemID: "abc"))
+        #expect(transcript.words == [TimedWord(text: "Hello", startMs: 1200), TimedWord(text: "world", startMs: 1700)])
+        #expect(transcript.windows == [.init(startMs: 1000, lengthMs: 20000), .init(startMs: 150000, lengthMs: 20000)])
+        let request = try #require(StubServerProtocol.requests(for: "t1.test").first)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer secret")
+        #expect(request.url?.absoluteString.contains("secret") == false)
+    }
+
+    @Test func aMissingTranscriptIsNilAndABadOneIsRefused() async throws {
+        StubServerProtocol.handlers["t2.test"] = { _ in (404, "{}") }
+        #expect(try await client("t2.test").transcript(itemID: "abc") == nil)
+        StubServerProtocol.handlers["t3.test"] = { _ in (200, #"{"version":2,"words":[]}"#) }
+        await #expect(throws: TranscriberClient.Failure.malformed) { _ = try await client("t3.test").transcript(itemID: "abc") }
+        StubServerProtocol.handlers["t4.test"] = { _ in (401, "") }
+        await #expect(throws: TranscriberClient.Failure.unauthorised) { _ = try await client("t4.test").transcript(itemID: "abc") }
+    }
+
+    @Test func healthNeedsNoToken() async throws {
+        StubServerProtocol.handlers["t5.test"] = { _ in (200, #"{"ok":true,"model":"small","device":"cpu","backend":"local","version":1}"#) }
+        let health = try await client("t5.test").health()
+        #expect(health.model == "small")
+        #expect(StubServerProtocol.requests(for: "t5.test").first?.value(forHTTPHeaderField: "Authorization") == nil)
+    }
+
+    @Test func waitingQueuesOnceThenPollsToTheEnd() async throws {
+        let counter = Counter()
+        StubServerProtocol.handlers["t6.test"] = { request in
+            let path = request.url?.path ?? ""
+            if path.hasPrefix("/transcripts") {
+                return counter.value < 3 ? (404, "{}") : (200, #"{"version":1,"words":[["a",1]]}"#)
+            }
+            if request.httpMethod == "PUT" { return (202, #"{"state":"queued","progress":0}"#) }
+            counter.bump()
+            return counter.value < 3 ? (200, #"{"state":"running","progress":0.5}"#) : (200, #"{"state":"done","progress":1}"#)
+        }
+        let seen = Counter()
+        let transcript = try await client("t6.test").waitForTranscript(
+            itemID: "abc", sampled: true, pollEvery: .milliseconds(5), progress: { _ in seen.bump() }
+        )
+        #expect(transcript.words.count == 1)
+        #expect(StubServerProtocol.requests(for: "t6.test").filter { $0.httpMethod == "PUT" }.count == 1)
+        #expect(seen.value >= 1)
+        let put = StubServerProtocol.requests(for: "t6.test").first { $0.httpMethod == "PUT" }
+        #expect(put?.url?.query == "mode=sampled")
+    }
+
+    @Test func aFailedJobSaysWhy() async throws {
+        StubServerProtocol.handlers["t7.test"] = { request in
+            if request.url?.path.hasPrefix("/transcripts") == true { return (404, "{}") }
+            return (202, #"{"state":"failed","error":"not a book"}"#)
+        }
+        await #expect(throws: TranscriberClient.Failure.jobFailed("not a book")) {
+            _ = try await client("t7.test").waitForTranscript(itemID: "abc", sampled: false, pollEvery: .milliseconds(5))
+        }
+    }
+
+    @Test func aServerThatIsNotThereIsUnreachable() async throws {
+        let dead = try TranscriberClient(address: "http://127.0.0.1:1", token: "t")
+        await #expect(throws: TranscriberClient.Failure.unreachable) { _ = try await dead.health() }
+    }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    func bump() { lock.lock(); count += 1; lock.unlock() }
+}

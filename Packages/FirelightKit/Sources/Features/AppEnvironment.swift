@@ -41,6 +41,7 @@ public final class AppEnvironment {
     /// Reading.
     public let reader: ReaderController
     /// Where the listener would be in the printed book.
+    public let transcriber: TranscriberSettings
     public let followAlong: FollowAlongController
 
     /// Sending books to an X4 Pro and reading along on it.
@@ -131,6 +132,7 @@ public final class AppEnvironment {
         DeviceLibraryRegistry.register(self.deviceLibrary)
         self.downloads = DownloadsController(session: session, persistence: persistence)
         self.followAlong = FollowAlongController()
+        self.transcriber = TranscriberSettings(keychain: keychain)
         self.x4 = X4ReadAlongController(
             player: self.player,
             chapters: { id in
@@ -185,7 +187,14 @@ public final class AppEnvironment {
                 return try await ebookFile(for: item)
             },
             window: { [weak self] in self?.followAlong.edition?.audioWindow ?? (0, 1) },
-            audioTracks: { [weak self] itemID in await self?.audioForSyncCheck(itemID: itemID) ?? [] }
+            audioTracks: { [weak self] itemID in await self?.audioForSyncCheck(itemID: itemID) ?? [] },
+            remoteTranscript: { [weak self] itemID, progress in
+                guard let self, let client = transcriber.client() else { return nil }
+                let sampled = !transcriber.wholeBook
+                return try await client.waitForTranscript(itemID: itemID, sampled: sampled) { fraction in
+                    Task { @MainActor in progress(fraction) }
+                }
+            }
         )
     }
 

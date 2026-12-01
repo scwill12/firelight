@@ -16,6 +16,7 @@ struct X4SettingsView: View {
             readerSection
             connectingSection
             wifiSection
+            serverSection
         }
         .navigationTitle(Text(L("X4 Pro")))
         .navigationBarTitleDisplayMode(.inline)
@@ -90,6 +91,33 @@ struct X4SettingsView: View {
             }
         } footer: {
             Text(L("When a paired X4 is around and the book playing has an ebook, Firelight asks whether to connect. You can also connect and disconnect from the player at any time."))
+        }
+    }
+
+    private var serverSection: some View {
+        @Bindable var settings = environment.transcriber
+        return Section {
+            TextField(L("Address"), text: $settings.address, prompt: Text(verbatim: "http://192.168.1.10:8787"))
+                .textContentType(.URL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField(L("Token"), text: $settings.token)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(L("Test connection")) { Task { await settings.test() } }
+                .disabled(!settings.isConfigured || settings.testResult == .testing)
+            switch settings.testResult {
+            case .idle: EmptyView()
+            case .testing: ProgressView()
+            case .ok(let message): Text(message).font(.footnote).foregroundStyle(Palette.secondaryText)
+            case .failed(let message): Text(message).font(.footnote).foregroundStyle(Palette.destructive)
+            }
+            Toggle(L("Transcribe the whole book"), isOn: $settings.wholeBook)
+        } header: {
+            Text(L("Transcription server"))
+        } footer: {
+            Text(L("Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself."))
         }
     }
 
