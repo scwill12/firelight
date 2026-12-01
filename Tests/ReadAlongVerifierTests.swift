@@ -682,3 +682,64 @@ private enum StubForTimeout {
         return try! TranscriberClient(address: "http://timeout.test:8787", token: "t", session: StubServerProtocol.session())
     }
 }
+
+// MARK: - Listening again where it was hard to hear
+
+@Suite("Second look")
+struct GapFillingTests {
+    /// Cannot hear clips that start inside one stretch, unless the clip is off the regular grid
+    /// (the first plan sits on multiples of 150 s; the second look does not).
+    private struct DeafPatch: ClipTranscriber {
+        let inner: FakeTranscriber
+        let from: UInt32
+        let to: UInt32
+        func words(startMs: UInt32, lengthMs: UInt32) async throws -> [TimedWord] {
+            if startMs >= from, startMs < to, startMs % 150_000 == 0 { return [] }
+            return try await inner.words(startMs: startMs, lengthMs: lengthMs)
+        }
+    }
+
+    @Test func aStretchTheFirstPassCouldNotHearIsListenedToAgain() async throws {
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: [])
+        let deaf = DeafPatch(inner: fixture.transcriber(), from: 300_000, to: 1_000_000)
+
+        let single = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [], clips: clips,
+            transcriber: deaf, durationMs: fixture.durationMs, epubBytes: 1, gapFilling: false
+        )
+        let filled = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [], clips: clips,
+            transcriber: deaf, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(single.report.longestGapMs > 500_000)
+        #expect(filled.report.longestGapMs < single.report.longestGapMs / 2)
+        #expect(filled.report.clipsTried > single.report.clipsTried)
+        #expect(filled.report.clipsTried <= single.report.clipsTried + max(30, clips.count * 2 / 5))
+    }
+
+    @Test func aBookThatNeedsNoSecondLookGetsNone() async throws {
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: fixture.chapterStarts)
+        let output = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            chapterStartsMs: fixture.chapterStarts, clips: clips, transcriber: fixture.transcriber(),
+            durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(output.report.clipsTried == clips.count)
+        #expect(output.report.p90ErrorMs != nil)
+    }
+
+    @Test func oldSavedReportsStillLoad() throws {
+        let old = #"{"medianErrorMs":2405,"verdict":"approximate","clipsTried":377,"worstErrorMs":11602,"anchorsUsed":589,"clipsMatched":294,"heldOut":58,"longestGapMs":441330}"#
+        let report = try JSONDecoder().decode(AlignmentReport.self, from: Data(old.utf8))
+        #expect(report.p90ErrorMs == nil)
+        #expect(report.verdict == .approximate)
+    }
+}

@@ -67,6 +67,9 @@ struct X4Sheet: View {
                             .font(.footnote)
                             .foregroundStyle(Palette.secondaryText)
                     }
+                    Text(L("Keep Firelight open until this finishes. Locking the phone pauses it."))
+                        .font(.footnote)
+                        .foregroundStyle(Palette.secondaryText)
                 }
                 Button(L("Stop"), role: .cancel) { x4.cancelSyncCheck() }
             case .waitingForServer(let progress):

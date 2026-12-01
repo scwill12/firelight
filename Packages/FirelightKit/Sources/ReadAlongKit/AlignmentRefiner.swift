@@ -21,11 +21,14 @@ public struct AlignmentReport: Sendable, Equatable, Codable {
     public var worstErrorMs: UInt32?
     /// The longest stretch of the audio with no measured point inside it.
     public var longestGapMs: UInt32
+    /// Nine in ten held-back clips landed within this. Absent in reports saved before it existed.
+    public var p90ErrorMs: UInt32?
 
     public init(
         verdict: Verdict, clipsTried: Int, clipsMatched: Int, anchorsUsed: Int, heldOut: Int,
-        medianErrorMs: UInt32?, worstErrorMs: UInt32?, longestGapMs: UInt32
+        medianErrorMs: UInt32?, worstErrorMs: UInt32?, longestGapMs: UInt32, p90ErrorMs: UInt32? = nil
     ) {
+        self.p90ErrorMs = p90ErrorMs
         self.verdict = verdict
         self.clipsTried = clipsTried
         self.clipsMatched = clipsMatched
@@ -43,7 +46,10 @@ public enum AlignmentRefiner {
         /// Every n-th matched clip is kept back from the map and used to test it.
         public var holdOutEvery = 4
         /// Held-back clips must land this close for a map to be called verified.
-        public var verifiedWorstMs: UInt32 = 10_000
+        // A page of the reader holds a minute or more of narration, so errors of this size
+        // move a page turn by a fraction of a page. These are a choice, not a measurement.
+        public var verifiedWorstMs: UInt32 = 20_000
+        public var verifiedP90Ms: UInt32 = 10_000
         public var verifiedMedianMs: UInt32 = 4_000
         /// Fewest held-back clips (not fixes: each clip gives two) a verdict of `verified` needs to rest on.
         public var minimumHeldOut = 3
@@ -133,6 +139,7 @@ public enum AlignmentRefiner {
         errors.sort()
         let median = errors.isEmpty ? nil : errors[errors.count / 2]
         let worst = errors.last
+        let p90 = errors.isEmpty ? nil : errors[min(errors.count - 1, errors.count * 9 / 10)]
 
         let times = [0] + anchors.map(\.timeMs) + [durationMs]
         let longestGap = zip(times, times.dropFirst()).map { $1 >= $0 ? $1 - $0 : 0 }.max() ?? durationMs
@@ -141,8 +148,9 @@ public enum AlignmentRefiner {
         if Double(clipsMatched) < settings.minimumMatchedFraction * Double(max(clipsTried, 1)) {
             verdict = .notTheSameBook
         } else if heldClipsTested.count >= settings.minimumHeldOut,
-                  let median, let worst,
-                  median <= settings.verifiedMedianMs, worst <= settings.verifiedWorstMs {
+                  let median, let worst, let p90,
+                  median <= settings.verifiedMedianMs, p90 <= settings.verifiedP90Ms,
+                  worst <= settings.verifiedWorstMs {
             verdict = .verified
         } else {
             verdict = .approximate
@@ -151,7 +159,7 @@ public enum AlignmentRefiner {
         let report = AlignmentReport(
             verdict: verdict, clipsTried: clipsTried, clipsMatched: clipsMatched,
             anchorsUsed: anchors.count, heldOut: heldClipsTested.count,
-            medianErrorMs: median, worstErrorMs: worst, longestGapMs: longestGap
+            medianErrorMs: median, worstErrorMs: worst, longestGapMs: longestGap, p90ErrorMs: p90
         )
         // Only a map the held-back clips agreed with stops calling itself an estimate.
         let flags: AlignmentMap.Flags = verdict == .verified ? [.checked] : [.estimated, .checked]

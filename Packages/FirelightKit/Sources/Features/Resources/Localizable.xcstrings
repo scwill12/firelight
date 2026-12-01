@@ -3399,6 +3399,17 @@
         }
       }
     },
+    "Keep Firelight open until this finishes. Locking the phone pauses it." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Firelight open until this finishes. Locking the phone pauses it."
+          }
+        }
+      }
+    },
     "Listening to the audiobook…" : {
       "extractionState" : "manual",
       "localizations" : {

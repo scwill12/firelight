@@ -5,6 +5,9 @@ import Persistence
 import PlaybackKit
 import ReadAlongKit
 import ReaderKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Sending books to an X4 Pro and reading along on it.
 ///
@@ -549,10 +552,20 @@ public final class X4ReadAlongController {
     public func checkSync(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) {
         guard checkTask == nil else { return }
         syncCheck = .running(done: 0, total: 0, matched: 0, source: .onDevice)
+        // Locking the phone suspends the app and the check with it, so keep the screen on
+        // for as long as the check runs.
+        setKeepsScreenOn(true)
         checkTask = Task { [weak self] in
             await self?.runSyncCheck(audio: audio, ebookFile: ebookFile, window: window)
+            self?.setKeepsScreenOn(false)
             self?.checkTask = nil
         }
+    }
+
+    private func setKeepsScreenOn(_ on: Bool) {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = on
+        #endif
     }
 
     public func cancelSyncCheck() {

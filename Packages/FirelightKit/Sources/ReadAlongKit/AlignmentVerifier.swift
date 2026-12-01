@@ -89,32 +89,33 @@ public enum AlignmentVerifier {
         epubBytes: UInt32,
         window: AlignmentBuilder.Window = (0, 1),
         refinerSettings: AlignmentRefiner.Settings = AlignmentRefiner.Settings(),
+        gapFilling: Bool = true,
         progress: @Sendable (Progress) -> Void = { _ in }
     ) async throws -> Output {
         let book = BookWords(documents: documents)
         let matcher = TranscriptMatcher(book: book)
         var fixes: [Fix] = []
         var matchedClips = 0
-        // The most recent confirmed place, to aim the next search near it.
-        var latest: (timeMs: UInt32, wordIndex: Int)?
+        var attempted: [Clip] = []
 
-        for (number, clip) in clips.enumerated() {
+        /// The nearest confirmed place at or before a moment, to aim the search near it.
+        func confirmed(before time: UInt32) -> (timeMs: UInt32, wordIndex: Int)? {
+            fixes.filter { $0.timeMs <= time }.max { $0.timeMs < $1.timeMs }.map { ($0.timeMs, $0.wordIndex) }
+        }
+
+        func listen(to clip: Clip, planned: Int) async throws {
             try Task.checkCancellation()
+            let number = attempted.count
+            attempted.append(clip)
             // A clip the recogniser cannot read is a gap, not a failure of the whole run.
             let heard = (try? await transcriber.words(startMs: clip.startMs, lengthMs: clip.lengthMs)) ?? []
-
+            let latest = confirmed(before: clip.startMs)
             if let match = matcher.match(
-                words: heard,
-                clipStartMs: clip.startMs,
-                searchRange: searchRange(
-                    around: clip.startMs, estimate: estimate, book: book, latest: latest, wide: false
-                )
+                words: heard, clipStartMs: clip.startMs,
+                searchRange: searchRange(around: clip.startMs, estimate: estimate, book: book, latest: latest, wide: false)
             ) ?? matcher.match(
-                words: heard,
-                clipStartMs: clip.startMs,
-                searchRange: searchRange(
-                    around: clip.startMs, estimate: estimate, book: book, latest: latest, wide: true
-                )
+                words: heard, clipStartMs: clip.startMs,
+                searchRange: searchRange(around: clip.startMs, estimate: estimate, book: book, latest: latest, wide: true)
             ) {
                 matchedClips += 1
                 for point in [match.first, match.last] where point.wordIndex < book.count {
@@ -123,14 +124,50 @@ public enum AlignmentVerifier {
                         position: book.positions[point.wordIndex], clip: number
                     ))
                 }
-                latest = (match.last.timeMs, match.last.wordIndex)
             }
-            progress(Progress(clipsDone: number + 1, clipsTotal: clips.count, clipsMatched: matchedClips))
+            progress(Progress(clipsDone: attempted.count, clipsTotal: max(planned, attempted.count), clipsMatched: matchedClips))
+        }
+
+        for clip in clips { try await listen(to: clip, planned: clips.count) }
+
+        // A stretch where several clips in a row could not be matched (a noisy recording, a
+        // passage the recogniser misheard) leaves the map to guess across it. Listen again inside
+        // any long stretch, at places not tried before, until it is short or the budget is spent.
+        if gapFilling {
+            let clipLength = clips.first?.lengthMs ?? 20_000
+            let budget = max(30, clips.count * 2 / 5)
+            var spent = 0
+            for round in 0..<2 where spent < budget {
+                let times = fixes.map(\.timeMs).sorted()
+                var wanted: [Clip] = []
+                for (low, high) in zip(times, times.dropFirst()) where high - low > Self.longGapMs {
+                    let pieces = max(Int((high - low) / Self.refineSpacingMs), 1)
+                    for step in 1...pieces {
+                        // Second round looks a third of a clip away from where the first did.
+                        let nudge = round == 0 ? 0 : clipLength / 3
+                        let start = low + UInt32(UInt64(high - low) * UInt64(step) / UInt64(pieces + 1)) + nudge
+                        guard start &+ clipLength <= durationMs else { continue }
+                        let overlaps = (attempted + wanted).contains {
+                            ($0.startMs > start ? $0.startMs - start : start - $0.startMs) < clipLength
+                        }
+                        if !overlaps { wanted.append(Clip(startMs: start, lengthMs: clipLength)) }
+                    }
+                }
+                wanted.sort { $0.startMs < $1.startMs }
+                let room = budget - spent
+                if wanted.count > room { wanted = Array(wanted.prefix(room)) }
+                if wanted.isEmpty { break }
+                let planned = attempted.count + wanted.count
+                for clip in wanted {
+                    try await listen(to: clip, planned: planned)
+                    spent += 1
+                }
+            }
         }
 
         do {
             let result = try AlignmentRefiner.refine(
-                fixes: fixes, clipsTried: clips.count, chapterAnchors: chapterAnchors,
+                fixes: fixes, clipsTried: attempted.count, chapterAnchors: chapterAnchors,
                 chapterStartsMs: chapterStartsMs, documents: documents, durationMs: durationMs, epubBytes: epubBytes,
                 window: window, settings: refinerSettings
             )
@@ -138,12 +175,17 @@ public enum AlignmentVerifier {
         } catch AlignmentRefiner.Failure.notEnoughMatches {
             // Nothing trustworthy was found: keep the estimate, and say the books do not agree.
             let report = AlignmentReport(
-                verdict: .notTheSameBook, clipsTried: clips.count, clipsMatched: matchedClips,
+                verdict: .notTheSameBook, clipsTried: attempted.count, clipsMatched: matchedClips,
                 anchorsUsed: 0, heldOut: 0, medianErrorMs: nil, worstErrorMs: nil, longestGapMs: durationMs
             )
             return Output(map: estimate, report: report)
         }
     }
+
+    /// A stretch with no measurement this long is worth listening to again.
+    static let longGapMs: UInt32 = 240_000
+    /// How far apart the second look's clips are placed inside such a stretch.
+    static let refineSpacingMs: UInt32 = 120_000
 
     /// Words to search for a clip. Near the last confirmed place when there is
     /// one, otherwise around what the estimate says, and never narrower than
