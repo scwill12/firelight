@@ -361,11 +361,31 @@ struct AlignmentBuilderTests {
             document(2, "<body><p>Cccc cccc.</p></body>"),
         ]
         // Without anchors chapter two would start a third of the way in.
-        let anchor = AlignmentBuilder.Anchor(position: .init(spine: 1, offset: 0), timeMs: 60_000)
-        let map = try AlignmentBuilder.estimated(
-            documents: documents, durationMs: 90_000, epubBytes: 1, anchors: [anchor]
-        )
+        let anchors = [
+            AlignmentBuilder.Anchor(position: .init(spine: 0, offset: 0), timeMs: 0),
+            AlignmentBuilder.Anchor(position: .init(spine: 1, offset: 0), timeMs: 60_000),
+        ]
+        let map = try AlignmentBuilder.estimated(documents: documents, durationMs: 90_000, epubBytes: 1, anchors: anchors)
         #expect(map.entries.map(\.startMs) == [0, 60_000, 75_000])
+    }
+
+    @Test("With anchors, text before the first one is not narrated and is left out")
+    func frontMatter() throws {
+        let documents = [
+            document(0, "<body><p>Contents. Chapter one. Chapter two.</p></body>"),
+            document(1, "<body><p>Real start here.</p></body>"),
+            document(2, "<body><p>Second chapter text.</p></body>"),
+        ]
+        let anchors = [
+            AlignmentBuilder.Anchor(position: .init(spine: 1, offset: 0), timeMs: 5_000),
+            AlignmentBuilder.Anchor(position: .init(spine: 2, offset: 0), timeMs: 50_000),
+        ]
+        let map = try AlignmentBuilder.estimated(documents: documents, durationMs: 100_000, epubBytes: 1, anchors: anchors)
+        #expect(map.entries.first?.position == .init(spine: 1, offset: 0))
+        #expect(map.entries.first?.startMs == 5_000)
+        #expect(map.entries.contains { $0.position.spine == 0 } == false)
+        #expect(map.position(atMs: 49_000)?.spine == 1)
+        #expect(map.position(atMs: 51_000)?.spine == 2)
     }
 
     @Test("Anchors that run backwards are refused")
@@ -613,14 +633,25 @@ struct ReadAlongSessionTests {
     func devicePosition() throws {
         var session = try session()
         _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(playing(at: 1_000), .started), now: 1)
         let actions = session.handle(.device(.position(.init(spine: 0, offset: 2_000), reason: .pageTurn)), now: 5)
         #expect(actions == [.seekAudio(toMs: 20_000)])
+    }
+
+    @Test("Paused, a page turned on the device leaves the audio alone")
+    func pausedDevicePosition() throws {
+        var session = try session()
+        _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(.init(isPlaying: false, bookTimeMs: 1_000, rate: 1), .paused), now: 1)
+        let actions = session.handle(.device(.position(.init(spine: 0, offset: 2_000), reason: .pageTurn)), now: 5)
+        #expect(actions.isEmpty)
     }
 
     @Test("Without a map, a device position cannot be acted on and says so")
     func noMap() throws {
         var session = ReadAlongSession(map: nil, epubBytes: 1)
         _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(playing(at: 0), .started), now: 0)
         let actions = session.handle(.device(.position(.init(spine: 0, offset: 5), reason: .tap)), now: 0)
         #expect(actions == [.notice(.noMap)])
         #expect(sent(session.handle(.player(playing(at: 0), .started), now: 1)).isEmpty)
@@ -1027,5 +1058,113 @@ struct FileSenderTests {
         #expect(DeviceMessage.decode(DeviceMessage.fileAck(ack).encoded(seq: 0)) == .fileAck(ack))
         #expect(DeviceMessage.decode(Data([0x90, 1, 99, 0, 0, 0, 0])) == nil)
         #expect(Array(DeviceMessage.fileAck(ack).encoded(seq: 0)) == [0x90, 5, 1, 4, 3, 2, 1])
+    }
+}
+
+// MARK: - Resync and jump
+
+@Suite("Resync and jump to position")
+struct ReadAlongUserRequestTests {
+    private func ready(playing: Bool = true) throws -> ReadAlongSession {
+        var session = ReadAlongSession(map: try makeMap(), epubBytes: 55)
+        _ = session.handle(.link(.ready), now: 0)
+        _ = session.handle(.player(.init(isPlaying: playing, bookTimeMs: 20_000, rate: 1), playing ? .started : .paused), now: 1)
+        return session
+    }
+
+    @Test("Moving the reader sends where the audio is, then the instruction to go there")
+    func moveReader() throws {
+        var session = try ready(playing: false)
+        let actions = session.handle(.user(.moveReaderHere), now: 10)
+        #expect(actions == [
+            .send(.pause(.init(audioMs: 20_000, position: .init(spine: 0, offset: 2_000), rate: 1))),
+            .send(.goTo),
+        ])
+        var playing = try ready()
+        #expect(playing.handle(.user(.moveReaderHere), now: 10).last == .send(.goTo))
+    }
+
+    @Test("Jumping to the reader asks first, and acts on the answer even when paused")
+    func jumpToReader() throws {
+        var session = try ready(playing: false)
+        #expect(session.handle(.user(.jumpToReader), now: 10) == [.send(.where)])
+        let answer = session.handle(.device(.position(.init(spine: 1, offset: 250), reason: .report)), now: 11)
+        #expect(answer == [.seekAudio(toMs: 40_000), .notice(.jumpedToReader)])
+    }
+
+    @Test("An unasked report is ignored, and an answer is used once")
+    func reportOnce() throws {
+        var session = try ready()
+        let report = DeviceMessage.position(.init(spine: 1, offset: 250), reason: .report)
+        #expect(session.handle(.device(report), now: 1).isEmpty)
+        _ = session.handle(.user(.jumpToReader), now: 2)
+        #expect(session.handle(.device(report), now: 3).count == 2)
+        #expect(session.handle(.device(report), now: 4).isEmpty)
+    }
+
+    @Test("Without a link, a map or a player, a request says it cannot be done")
+    func cannot() throws {
+        var offline = ReadAlongSession(map: try makeMap(), epubBytes: 1)
+        #expect(offline.handle(.user(.jumpToReader), now: 0) == [.notice(.cannotAct)])
+        var noMap = ReadAlongSession(map: nil, epubBytes: 1)
+        _ = noMap.handle(.link(.ready), now: 0)
+        #expect(noMap.handle(.user(.jumpToReader), now: 1) == [.notice(.cannotAct)])
+        var noPlayer = ReadAlongSession(map: try makeMap(), epubBytes: 1)
+        _ = noPlayer.handle(.link(.ready), now: 0)
+        #expect(noPlayer.handle(.user(.moveReaderHere), now: 1) == [.notice(.cannotAct)])
+    }
+
+    @Test("A dropped link forgets a question that was never answered")
+    func linkDropForgets() throws {
+        var session = try ready()
+        _ = session.handle(.user(.jumpToReader), now: 1)
+        _ = session.handle(.link(.disconnected), now: 2)
+        _ = session.handle(.link(.ready), now: 3)
+        let report = DeviceMessage.position(.init(spine: 1, offset: 250), reason: .report)
+        #expect(session.handle(.device(report), now: 4).isEmpty)
+    }
+
+    @Test("The new messages are two bytes")
+    func wire() {
+        #expect([UInt8](PhoneMessage.where.encoded(seq: 7)) == [0x14, 7])
+        #expect([UInt8](PhoneMessage.goTo.encoded(seq: 8)) == [0x15, 8])
+        #expect(PhoneMessage.decode(PhoneMessage.goTo.encoded(seq: 8))?.message == .goTo)
+        let report = DeviceMessage.position(.init(spine: 3, offset: 9), reason: .report)
+        #expect(DeviceMessage.decode(report.encoded(seq: 0)) == report)
+    }
+}
+
+// MARK: - Offering to connect
+
+@Suite("Offering to connect")
+struct ConnectionOfferTests {
+    private func ask(
+        enabled: Bool = true, paired: Bool = true, reading: Bool = false, asking: Bool = false,
+        item: String? = "a", asked: Set<String> = [], refused: Set<String> = []
+    ) -> Bool {
+        ConnectionOffer.shouldAsk(
+            offersEnabled: enabled, hasPairedReader: paired, isReadingAlong: reading, isAlreadyAsking: asking,
+            itemID: item, askedThisLaunch: asked, refusedForGood: refused
+        )
+    }
+
+    @Test("Asks when everything is right")
+    func asks() { #expect(ask()) }
+
+    @Test("Stays quiet unless it has every reason to speak")
+    func quiet() {
+        #expect(!ask(enabled: false))
+        #expect(!ask(paired: false))
+        #expect(!ask(reading: true))
+        #expect(!ask(asking: true))
+        #expect(!ask(item: nil))
+    }
+
+    @Test("Asks once per book per launch, and never after a firm no")
+    func onceEach() {
+        #expect(!ask(asked: ["a"]))
+        #expect(ask(asked: ["b"]))
+        #expect(!ask(refused: ["a"]))
+        #expect(ask(refused: ["b"]))
     }
 }

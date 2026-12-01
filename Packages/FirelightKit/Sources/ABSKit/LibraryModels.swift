@@ -64,6 +64,8 @@ public struct ABSBookMedia: Sendable, Hashable, Codable {
     public let size: Int64?
     /// `epub`, `pdf`, `mobi`… or absent when there is no ebook.
     public let ebookFormat: String?
+    /// Audiobook chapters. Only the expanded item carries them.
+    public let chapters: [ABSChapter]?
 }
 
 /// A library item.

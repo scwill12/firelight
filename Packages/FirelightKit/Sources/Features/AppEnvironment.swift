@@ -131,7 +131,13 @@ public final class AppEnvironment {
         DeviceLibraryRegistry.register(self.deviceLibrary)
         self.downloads = DownloadsController(session: session, persistence: persistence)
         self.followAlong = FollowAlongController()
-        self.x4 = X4ReadAlongController(player: self.player)
+        self.x4 = X4ReadAlongController(
+            player: self.player,
+            chapters: { id in
+                guard let client = session.client() else { return [] }
+                return (try? await client.item(id: id, expanded: true).media?.chapters) ?? []
+            }
+        )
         self.lists = ListsController(client: { session.client() })
         self.podcasts = PodcastController(session: session, persistence: persistence)
 
@@ -159,6 +165,27 @@ public final class AppEnvironment {
         wirePlaybackToJournal()
         wirePlaybackToDownloads()
         wireCoverCredentials()
+        wireX4()
+    }
+
+    /// Gives the X4 controller what it needs from the rest of the app. Done here,
+    /// after everything exists, because the closures need `self`.
+    private func wireX4() {
+        x4.configure(
+            edition: { [weak self] audioID in
+                guard let self, let item = await library.item(id: audioID) else { return nil }
+                let edition = await library.edition(of: item)
+                guard let audio = edition.audio, let ebook = edition.ebook, audio.id == audioID,
+                      ebook.ebookFormat.flatMap(EbookFormatDetector.format(forFileExtension:)) == .epub
+                else { return nil }
+                return X4ReadAlongController.Book(audio: audio, ebook: ebook)
+            },
+            ebookFile: { [weak self] item in
+                guard let self else { throw CancellationError() }
+                return try await ebookFile(for: item)
+            },
+            window: { [weak self] in self?.followAlong.edition?.audioWindow ?? (0, 1) }
+        )
     }
 
     /// Covers live outside the API client, so they have to be told when the

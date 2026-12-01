@@ -90,13 +90,24 @@ public enum AlignmentBuilder {
         let spanMs = max(endMs, startMs) - startMs
 
         // Anchors in terms of characters-before, so the line can bend through them.
-        var points: [(chars: UInt64, timeMs: UInt64)] = []
-        points.append((0, startMs))
+        var anchorPoints: [(chars: UInt64, timeMs: UInt64)] = []
         for anchor in anchors {
             guard let chars = charsBefore(anchor.position, documents: documents) else { continue }
-            points.append((chars, UInt64(anchor.timeMs)))
+            guard anchor.timeMs <= durationMs else { throw Failure.anchorsOutOfOrder }
+            anchorPoints.append((chars, UInt64(anchor.timeMs)))
         }
-        points.append((totalChars, startMs + spanMs))
+
+        var points: [(chars: UInt64, timeMs: UInt64)]
+        if let first = anchorPoints.first {
+            // With anchors the text before the first one (a table of contents, a
+            // copyright page) is not narrated and is left out of the map.
+            sentences.removeAll { $0.charsBefore < first.chars }
+            guard !sentences.isEmpty else { throw Failure.noText }
+            points = anchorPoints
+            points.append((totalChars, max(startMs + spanMs, anchorPoints.last?.timeMs ?? 0)))
+        } else {
+            points = [(0, startMs), (totalChars, startMs + spanMs)]
+        }
         for pair in zip(points, points.dropFirst()) where pair.1.chars < pair.0.chars || pair.1.timeMs < pair.0.timeMs {
             throw Failure.anchorsOutOfOrder
         }

@@ -30,6 +30,10 @@ public enum PhoneMessage: Sendable, Equatable {
     case pause(PlaybackState)
     case seek(PlaybackState)
     case heartbeat(PlaybackState)
+    /// Ask for the page the reader is showing.
+    case `where`
+    /// Go to the place in the state message just sent, even when the audio is paused.
+    case goTo
     case bye
 
     public static let protocolVersion: UInt8 = 1
@@ -40,6 +44,8 @@ public enum PhoneMessage: Sendable, Equatable {
         static let pause: UInt8 = 0x11
         static let seek: UInt8 = 0x12
         static let heartbeat: UInt8 = 0x13
+        static let `where`: UInt8 = 0x14
+        static let goTo: UInt8 = 0x15
         static let bye: UInt8 = 0x1F
     }
 
@@ -57,6 +63,12 @@ public enum PhoneMessage: Sendable, Equatable {
         case .pause(let state): Self.write(Code.pause, seq, state, to: &writer)
         case .seek(let state): Self.write(Code.seek, seq, state, to: &writer)
         case .heartbeat(let state): Self.write(Code.heartbeat, seq, state, to: &writer)
+        case .where:
+            writer.u8(Code.where)
+            writer.u8(seq)
+        case .goTo:
+            writer.u8(Code.goTo)
+            writer.u8(seq)
         case .bye:
             writer.u8(Code.bye)
             writer.u8(seq)
@@ -90,6 +102,8 @@ public enum PhoneMessage: Sendable, Equatable {
         case Code.pause: return state().map { (seq, .pause($0)) }
         case Code.seek: return state().map { (seq, .seek($0)) }
         case Code.heartbeat: return state().map { (seq, .heartbeat($0)) }
+        case Code.where: return (seq, .where)
+        case Code.goTo: return (seq, .goTo)
         case Code.bye: return (seq, .bye)
         default: return nil
         }
@@ -129,6 +143,8 @@ public enum DeviceMessage: Sendable, Equatable {
         case pageTurn = 0
         /// The reader tapped a sentence.
         case tap = 1
+        /// The answer to a `where` request.
+        case report = 2
     }
 
     case status(DeviceStatus)

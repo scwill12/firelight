@@ -37,6 +37,26 @@ public struct RootView: View {
             requestReview()
             environment.shouldAskForReview = false
         }
+        // A book with an ebook starts playing and an X4 is paired: offer to connect, once,
+        // instead of sending the listener to Settings.
+        .onChange(of: environment.player.state) {
+            guard environment.player.state == .playing else { return }
+            Task { await environment.x4.considerOffering() }
+        }
+        .alert(
+            L("Read along on your X4?"),
+            isPresented: Binding(
+                get: { environment.x4.offer != nil },
+                set: { if !$0 { environment.x4.declineOffer(never: false) } }
+            ),
+            presenting: environment.x4.offer
+        ) { _ in
+            Button(L("Connect")) { environment.x4.acceptOffer() }
+            Button(L("Not now"), role: .cancel) { environment.x4.declineOffer(never: false) }
+            Button(L("Don't ask for this book")) { environment.x4.declineOffer(never: true) }
+        } message: { book in
+            Text(L("\(book.audio.title) can turn the pages on your X4 while it plays. Open the book on the X4 first."))
+        }
         // A file opened in Firelight — over AirDrop, from Messages or Files.
         .onOpenURL { url in
             Task { await environment.receive([url]) }

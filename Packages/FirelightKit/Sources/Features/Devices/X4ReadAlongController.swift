@@ -1,4 +1,5 @@
 import Foundation
+import ABSKit
 import Observation
 import Persistence
 import PlaybackKit
@@ -32,34 +33,94 @@ public final class X4ReadAlongController {
     /// Firmware version of the reader that last answered, from the connection check.
     public private(set) var checkedVersion: String?
     public private(set) var hostCheckFailed = false
+    public private(set) var searchTimedOut = false
+    /// How many audiobook chapters were matched to the ebook's table of contents in the last map, and how many there were.
+    public private(set) var chapterMatches: (matched: Int, total: Int)?
+
+    /// An audiobook and the ebook of the same title: what read-along needs.
+    public struct Book: Sendable, Equatable {
+        public let audio: LibraryItemSummary
+        public let ebook: LibraryItemSummary
+    }
+
+    public enum Connection: Equatable, Sendable {
+        /// Not reading along.
+        case off
+        case searching
+        case connected
+        /// Looked for a while and the reader did not answer.
+        case notFound
+    }
+
+    /// The book playing now, if it has an ebook to read along with.
+    public private(set) var eligibleBook: Book?
+    /// A question for the listener: connect to the X4 for this book?
+    public private(set) var offer: Book?
+    /// Something that just happened and is worth a line, such as "Moved the X4".
+    public private(set) var note: String?
+    /// Counts notes, so the interface can answer each with a tap of haptics.
+    public private(set) var noteCount = 0
 
     public let radio: X4Radio
 
+    public var connection: Connection {
+        guard isReadingAlong else { return .off }
+        if radio.state == .connected { return .connected }
+        return searchTimedOut ? .notFound : .searching
+    }
+
+    /// Whether to ask, when a book with an ebook starts playing and a reader is paired.
+    public var offersConnections: Bool {
+        get { defaults.object(forKey: Self.offerKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Self.offerKey) }
+    }
+
     @ObservationIgnored private let player: PlaybackController
+    @ObservationIgnored private let chapters: @MainActor (String) async -> [ABSChapter]
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let mapDirectory: URL
     @ObservationIgnored private var session: ReadAlongSession?
     @ObservationIgnored private var observer = PlayerObserver()
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var audioID: String?
+    @ObservationIgnored private var edition: @MainActor (String) async -> Book? = { _ in nil }
+    @ObservationIgnored private var ebookFile: @MainActor (LibraryItemSummary) async throws -> URL = { _ in
+        throw CancellationError()
+    }
+    @ObservationIgnored private var window: @MainActor () -> (start: Double, end: Double) = { (0, 1) }
+    @ObservationIgnored private var asked: Set<String> = []
+    @ObservationIgnored private var searchTimeout: Task<Void, Never>?
+    @ObservationIgnored private var noteClear: Task<Void, Never>?
     @ObservationIgnored private var activeSender: FileSender?
     @ObservationIgnored private var lastFileActivity: TimeInterval = 0
+    @ObservationIgnored private var jumpWatch: Task<Void, Never>?
 
     private static let hostKey = "firelight.x4.host"
+    private static let offerKey = "firelight.x4.offerConnection"
+    private static let neverKey = "firelight.x4.neverOffer"
 
     public init(
         player: PlaybackController,
+        chapters: @escaping @MainActor (String) async -> [ABSChapter] = { _ in [] },
         radio: X4Radio = X4Radio(),
         defaults: UserDefaults = .standard,
         mapDirectory: URL? = nil
     ) {
         self.player = player
+        self.chapters = chapters
         self.radio = radio
         self.defaults = defaults
         self.mapDirectory = mapDirectory
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("ReadAlong", isDirectory: true)
-        radio.onLink = { [weak self] link in self?.feed(.link(link)) }
+        radio.onLink = { [weak self] link in
+            guard let self else { return }
+            if link == .ready {
+                searchTimeout?.cancel()
+                searchTimedOut = false
+            }
+            feed(.link(link))
+        }
         radio.onMessage = { [weak self] message in
             guard let self else { return }
             if case .fileAck(let ack) = message {
@@ -68,6 +129,120 @@ public final class X4ReadAlongController {
             } else {
                 feed(.device(message))
             }
+        }
+    }
+
+    /// Where the controller finds a book's other edition, its ebook file, and the
+    /// listener's calibration. Set once, after the environment is built.
+    public func configure(
+        edition: @escaping @MainActor (String) async -> Book?,
+        ebookFile: @escaping @MainActor (LibraryItemSummary) async throws -> URL,
+        window: @escaping @MainActor () -> (start: Double, end: Double)
+    ) {
+        self.edition = edition
+        self.ebookFile = ebookFile
+        self.window = window
+    }
+
+    // MARK: - From the player
+
+    /// Works out whether the playing book can be read along with, and keeps the answer.
+    public func prepare(forAudioItemID id: String) async {
+        guard radio.saved != nil else {
+            eligibleBook = nil
+            return
+        }
+        if eligibleBook?.audio.id == id { return }
+        // A different book: the session belongs to the one before, so it ends.
+        if isReadingAlong, audioID != id { stopReadAlong() }
+        eligibleBook = await edition(id)
+    }
+
+    /// Connects to the saved reader for the book that is playing.
+    public func connect() async {
+        guard let book = eligibleBook else { return }
+        guard let file = try? await ebookFile(book.ebook) else {
+            show(L("Couldn't get the ebook. Check your connection."))
+            return
+        }
+        await startReadAlong(audio: book.audio, ebookFile: file, window: window())
+    }
+
+    public func disconnect() { stopReadAlong() }
+
+    /// "Move the X4 to this point."
+    public func moveReaderHere() {
+        guard connection == .connected else { return }
+        feed(.user(.moveReaderHere))
+        show(L("Moved the X4 to this point."))
+    }
+
+    /// "Jump to the X4's page."
+    public func jumpToReader() {
+        guard connection == .connected else { return }
+        feed(.user(.jumpToReader))
+        jumpWatch?.cancel()
+        jumpWatch = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.show(L("The X4 didn't answer. Try again."))
+        }
+    }
+
+    /// Called when playback starts. Asks once per book per launch, and never for a book
+    /// the listener said no to for good.
+    public func considerOffering() async {
+        guard ConnectionOffer.shouldAsk(
+            offersEnabled: offersConnections, hasPairedReader: radio.saved != nil, isReadingAlong: isReadingAlong,
+            isAlreadyAsking: offer != nil, itemID: player.itemID, askedThisLaunch: asked, refusedForGood: neverOffered
+        ), let id = player.itemID else { return }
+        await prepare(forAudioItemID: id)
+        guard let book = eligibleBook, book.audio.id == id, player.itemID == id, !isReadingAlong else { return }
+        asked.insert(id)
+        offer = book
+    }
+
+    public func acceptOffer() {
+        guard offer != nil else { return }
+        offer = nil
+        Task { await connect() }
+    }
+
+    public func declineOffer(never: Bool) {
+        if never, let id = offer?.audio.id { neverOffered.insert(id) }
+        offer = nil
+    }
+
+    /// Starts looking again after a timeout.
+    public func retry() {
+        guard isReadingAlong else { return }
+        searchTimedOut = false
+        radio.connect()
+        armSearchTimeout()
+    }
+
+    private var neverOffered: Set<String> {
+        get { Set(defaults.stringArray(forKey: Self.neverKey) ?? []) }
+        set { defaults.set(Array(newValue), forKey: Self.neverKey) }
+    }
+
+    private func show(_ text: String) {
+        note = text
+        noteCount += 1
+        noteClear?.cancel()
+        noteClear = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled else { return }
+            self?.note = nil
+        }
+    }
+
+    private func armSearchTimeout() {
+        searchTimeout?.cancel()
+        searchTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, let self, radio.state != .connected else { return }
+            searchTimedOut = true
         }
     }
 
@@ -254,16 +429,23 @@ public final class X4ReadAlongController {
         epubFile: URL, audio: LibraryItemSummary, window: (start: Double, end: Double)
     ) async throws -> AlignmentMap {
         let bytes = (try? epubFile.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt32.init(clamping:)) ?? 0
-        let key = "\(audio.id)-\(bytes)-\(Int(window.start * 1000))-\(Int(window.end * 1000))"
+        // "v2": maps made before chapter anchors existed are not reused.
+        let key = "v2-\(audio.id)-\(bytes)-\(Int(window.start * 1000))-\(Int(window.end * 1000))"
         let cached = mapDirectory.appendingPathComponent("\(key).align")
         if let data = try? Data(contentsOf: cached), let map = try? AlignmentMap(decoding: data) { return map }
 
-        let documents = try await EPUBSpineText.documents(fileURL: epubFile)
+        let book = try await EPUBSpineText.book(fileURL: epubFile)
+        let audioChapters = await chapters(audio.id).sorted { $0.start < $1.start }.map {
+            ChapterAnchors.AudioChapter(title: $0.title ?? "", startMs: UInt32(clamping: Int($0.start * 1000)))
+        }
+        let anchors = ChapterAnchors.anchors(audio: audioChapters, contents: book.contents)
+        chapterMatches = (anchors.count, audioChapters.count)
         let map = try AlignmentBuilder.estimated(
-            documents: documents,
+            documents: book.documents,
             durationMs: UInt32(clamping: Int(audio.duration * 1000)),
             epubBytes: bytes,
-            window: window
+            window: window,
+            anchors: anchors
         )
         try? FileManager.default.createDirectory(at: mapDirectory, withIntermediateDirectories: true)
         try? map.encoded().write(to: cached, options: .atomic)
@@ -283,7 +465,9 @@ public final class X4ReadAlongController {
             audioID = audio.id
             observer.reset()
             isReadingAlong = true
+            searchTimedOut = false
             radio.connect()
+            armSearchTimeout()
             startLoop()
         } catch {
             notice = L("Couldn't prepare the book for the reader.")
@@ -293,6 +477,9 @@ public final class X4ReadAlongController {
     public func stopReadAlong() {
         loop?.cancel()
         loop = nil
+        searchTimeout?.cancel()
+        jumpWatch?.cancel()
+        searchTimedOut = false
         radio.send(.bye)
         radio.disconnect()
         session = nil
@@ -342,6 +529,11 @@ public final class X4ReadAlongController {
         case .bookMismatch: self.notice = L("The book open on the reader isn't this one.")
         case .deviceStatus(let status):
             if status.flags.contains(.bookMatches) { self.notice = nil }
+        case .jumpedToReader:
+            jumpWatch?.cancel()
+            show(L("Jumped to the X4's page."))
+        case .cannotAct:
+            show(L("Not ready yet. Try again in a moment."))
         }
     }
 }

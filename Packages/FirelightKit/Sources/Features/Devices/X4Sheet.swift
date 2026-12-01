@@ -74,6 +74,11 @@ struct X4Sheet: View {
             }
             switch x4.transfer {
             case .done(let mapIncluded, let estimated):
+                if mapIncluded, let matches = x4.chapterMatches {
+                    Text(L("Matched \(matches.matched) of \(matches.total) chapters to the table of contents."))
+                        .font(.footnote)
+                        .foregroundStyle(Palette.secondaryText)
+                }
                 Text(mapIncluded
                      ? (estimated
                         ? L("Sent. The reader will turn pages by an estimate from the length of the text.")

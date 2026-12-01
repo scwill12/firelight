@@ -16,7 +16,8 @@ import Foundation
 ///   message or a drifting clock is corrected within a couple of seconds.
 /// - **link comes back**: the current state is sent again at once.
 ///
-/// And in the other direction, a page turned on the device becomes a seek.
+/// And in the other direction, a page turned on the device becomes a seek, while the
+/// audio is playing. Paused, the two are independent.
 public struct ReadAlongSession: Sendable {
     public struct Configuration: Sendable, Equatable {
         /// Milliseconds between heartbeats while playing.
@@ -65,6 +66,16 @@ public struct ReadAlongSession: Sendable {
         case map(AlignmentMap?)
         /// Time has passed with nothing else to say.
         case tick
+        /// The listener asked for something.
+        case user(UserRequest)
+    }
+
+    /// What the listener can ask of the pair.
+    public enum UserRequest: Sendable, Equatable {
+        /// Put the reader at the place the audio has reached, whether or not it is playing.
+        case moveReaderHere
+        /// Put the audio at the page the reader is showing.
+        case jumpToReader
     }
 
     public enum Notice: Sendable, Equatable {
@@ -72,6 +83,10 @@ public struct ReadAlongSession: Sendable {
         case noMap
         /// The device says its copy of the book is not the one the phone has.
         case bookMismatch
+        /// The reader answered a `jumpToReader`.
+        case jumpedToReader
+        /// A request was made with nothing to act on: no map, or nothing playing.
+        case cannotAct
         case deviceStatus(DeviceStatus)
     }
 
@@ -91,6 +106,8 @@ public struct ReadAlongSession: Sendable {
     private var player: Player?
     private var lastSentAt: UInt64?
     private var announced = false
+    /// A `where` is out and its answer should move the audio, playing or not.
+    private var awaitingReport = false
 
     public init(map: AlignmentMap?, epubBytes: UInt32, configuration: Configuration = Configuration()) {
         self.map = map
@@ -113,6 +130,8 @@ public struct ReadAlongSession: Sendable {
             return handleDevice(message)
         case .tick:
             return heartbeat(now: now)
+        case .user(let request):
+            return handleUser(request, now: now)
         }
     }
 
@@ -122,6 +141,7 @@ public struct ReadAlongSession: Sendable {
         link = newLink
         guard newLink == .ready else {
             announced = false
+            awaitingReport = false
             deviceStatus = nil
             return []
         }
@@ -165,6 +185,24 @@ public struct ReadAlongSession: Sendable {
         }
     }
 
+    // MARK: - The listener
+
+    private mutating func handleUser(_ request: UserRequest, now: UInt64) -> [Action] {
+        guard link == .ready, announced else { return [.notice(.cannotAct)] }
+        switch request {
+        case .moveReaderHere:
+            guard let player, let message = stateMessage(for: player, change: .seeked) else {
+                return [.notice(.cannotAct)]
+            }
+            lastSentAt = now
+            return [.send(message), .send(.goTo)]
+        case .jumpToReader:
+            guard map != nil else { return [.notice(.cannotAct)] }
+            awaitingReport = true
+            return [.send(.where)]
+        }
+    }
+
     // MARK: - Device
 
     private mutating func handleDevice(_ message: DeviceMessage) -> [Action] {
@@ -177,10 +215,20 @@ public struct ReadAlongSession: Sendable {
         case .fileAck:
             // File transfer is its own conversation; the session has no part in it.
             return []
-        case .position(let position, _):
+        case .position(let position, let reason):
             // Hearing it counts as proof the link is up, but a position from a
             // device we have not said hello to is not ours to act on.
             guard announced else { return [] }
+            if reason == .report {
+                // The answer to a question: act on it once, whatever the audio is doing.
+                guard awaitingReport else { return [] }
+                awaitingReport = false
+                guard let map, let time = map.time(at: position) else { return [.notice(.noMap)] }
+                return [.seekAudio(toMs: time), .notice(.jumpedToReader)]
+            }
+            // Paused, the reader is being read on its own. Moving the audio to match would
+            // lose the listener's place for no reason; it follows only while playing.
+            guard player?.isPlaying == true else { return [] }
             guard let map, let time = map.time(at: position) else { return [.notice(.noMap)] }
             return [.seekAudio(toMs: time)]
         }

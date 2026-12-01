@@ -15,14 +15,19 @@ public enum EPUBSpineText {
         case noPackage
     }
 
-    /// Everything in the OPF the map needs: where each spine item is.
-    struct Package: Equatable {
-        /// Paths inside the archive, in spine order.
-        var spinePaths: [String]
+    /// The book as the map builder wants it.
+    public struct Book: Sendable {
+        public var documents: [AlignmentBuilder.Document]
+        public var contents: [ChapterAnchors.ContentsEntry]
     }
 
     /// Opens the book and scans each document in its spine.
     public static func documents(fileURL: URL) async throws -> [AlignmentBuilder.Document] {
+        try await book(fileURL: fileURL).documents
+    }
+
+    /// The documents, and the table of contents placed in them.
+    public static func book(fileURL: URL) async throws -> Book {
         guard let url = FileURL(url: fileURL) else { throw Failure.unreadable }
         let retriever = AssetRetriever(httpClient: DefaultHTTPClient())
         guard case .container(let asset) = try await retriever.retrieve(url: url).get() else {
@@ -37,9 +42,9 @@ public enum EPUBSpineText {
         }
 
         guard let containerXML = await read("META-INF/container.xml"),
-              let packagePath = packagePath(inContainerXML: containerXML),
+              let packagePath = EPUBPackage.packagePath(inContainerXML: containerXML),
               let opf = await read(packagePath),
-              let package = parsePackage(opf: opf, packagePath: packagePath)
+              let package = EPUBPackage.parsePackage(opf: opf, packagePath: packagePath)
         else { throw Failure.noPackage }
 
         let scanner = VisibleTextScanner()
@@ -51,75 +56,14 @@ public enum EPUBSpineText {
                 ?? VisibleTextScanner.Result(text: [], idOffsets: [:], blockBoundaries: [])
             documents.append(AlignmentBuilder.Document(spine: UInt16(clamping: index), text: text))
         }
-        return documents
-    }
 
-    // MARK: - Parsing
-
-    /// `<rootfile full-path="OEBPS/content.opf">`.
-    static func packagePath(inContainerXML data: Data) -> String? {
-        let parser = ElementCollector(wanted: ["rootfile"])
-        parser.run(data)
-        return parser.elements.first?["full-path"]
-    }
-
-    /// Spine items in order, as archive paths.
-    static func parsePackage(opf data: Data, packagePath: String) -> Package? {
-        let parser = ElementCollector(wanted: ["item", "itemref"])
-        parser.run(data)
-
-        var hrefByID: [String: String] = [:]
-        for element in parser.elements where element["_name"] == "item" {
-            if let id = element["id"], let href = element["href"] { hrefByID[id] = href }
+        var raw: [EPUBPackage.RawEntry] = []
+        if let nav = package.navigationPath, let data = await read(nav) {
+            raw = EPUBPackage.parseNavigation(data, path: nav)
         }
-        let base = (packagePath as NSString).deletingLastPathComponent
-        var paths: [String] = []
-        for element in parser.elements where element["_name"] == "itemref" {
-            guard let idref = element["idref"], let href = hrefByID[idref] else { continue }
-            let decoded = href.removingPercentEncoding ?? href
-            let withoutFragment = decoded.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
-                .first.map(String.init) ?? decoded
-            paths.append(normalise(base.isEmpty ? withoutFragment : "\(base)/\(withoutFragment)"))
+        if raw.isEmpty, let ncx = package.ncxPath, let data = await read(ncx) {
+            raw = EPUBPackage.parseNCX(data, path: ncx)
         }
-        return paths.isEmpty ? nil : Package(spinePaths: paths)
-    }
-
-    /// Resolves `.` and `..` in an archive path.
-    static func normalise(_ path: String) -> String {
-        var parts: [Substring] = []
-        for part in path.split(separator: "/", omittingEmptySubsequences: true) {
-            if part == "." { continue }
-            if part == "..", !parts.isEmpty { parts.removeLast(); continue }
-            parts.append(part)
-        }
-        return parts.joined(separator: "/")
-    }
-
-    /// Collects the attributes of the named elements, in document order, with
-    /// the element's own name under `_name`. Names are matched without any
-    /// namespace prefix.
-    private final class ElementCollector: NSObject, XMLParserDelegate {
-        private let wanted: Set<String>
-        private(set) var elements: [[String: String]] = []
-
-        init(wanted: Set<String>) { self.wanted = wanted }
-
-        func run(_ data: Data) {
-            let parser = XMLParser(data: data)
-            parser.delegate = self
-            parser.shouldProcessNamespaces = false
-            parser.parse()
-        }
-
-        func parser(
-            _ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
-            qualifiedName: String?, attributes attributeDict: [String: String]
-        ) {
-            let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
-            guard wanted.contains(local) else { return }
-            var attributes = attributeDict
-            attributes["_name"] = local
-            elements.append(attributes)
-        }
+        return Book(documents: documents, contents: EPUBPackage.place(raw, spinePaths: package.spinePaths, documents: documents))
     }
 }

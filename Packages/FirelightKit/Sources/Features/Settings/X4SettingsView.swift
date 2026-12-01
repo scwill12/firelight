@@ -14,6 +14,7 @@ struct X4SettingsView: View {
     var body: some View {
         Form {
             readerSection
+            connectingSection
             wifiSection
         }
         .navigationTitle(Text(L("X4 Pro")))
@@ -76,6 +77,19 @@ struct X4SettingsView: View {
             Text(L("Bluetooth"))
         } footer: {
             Text(L("On the reader, turn on Read Along in Settings and open a book. It shows up here while the book is open."))
+        }
+    }
+
+    private var connectingSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { x4.offersConnections },
+                set: { x4.offersConnections = $0 }
+            )) {
+                Text(L("Offer to connect when I play"))
+            }
+        } footer: {
+            Text(L("When a paired X4 is around and the book playing has an ebook, Firelight asks whether to connect. You can also connect and disconnect from the player at any time."))
         }
     }
 

@@ -49,6 +49,12 @@ struct PlayerView: View {
             guard let itemID = player.itemID else { return }
             environment.followAlong.load(itemID: itemID)
         }
+        // Whether this book has an ebook the X4 can show. Cheap, and only does anything
+        // when a reader has been paired.
+        .task(id: player.itemID) {
+            guard let itemID = player.itemID else { return }
+            await environment.x4.prepare(forAudioItemID: itemID)
+        }
         // Shake to extend the sleep timer — the one gesture you can manage
         // half asleep.
         .onShake {
@@ -132,6 +138,7 @@ struct PlayerView: View {
             .animation(Motion.animation(reduceMotion: reduceMotion), value: player.timeDisplay)
 
             followAlongLine
+            x4Line
 
             transport
             secondaryControls
@@ -140,6 +147,14 @@ struct PlayerView: View {
         }
         .padding(.top, Spacing.s)
         .foregroundStyle(palette.primaryText.color)
+    }
+
+    /// The X4, when one is paired and this book has an ebook for it.
+    @ViewBuilder
+    private var x4Line: some View {
+        if environment.x4.radio.saved != nil, environment.x4.eligibleBook?.audio.id == player.itemID {
+            X4PlayerControl(primary: palette.primaryText.color, accent: palette.accent.color)
+        }
     }
 
     /// Roughly where this would be in the listener's own copy.
