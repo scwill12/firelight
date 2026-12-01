@@ -150,8 +150,25 @@ public enum DeviceMessage: Sendable, Equatable {
     case status(DeviceStatus)
     case position(TextPosition, reason: Reason)
     case fileAck(FileAck)
+    /// The first words of the page the reader has just drawn.
+    case pageText(PageText)
+
+    /// What the reader says about a page, so the phone can check the two agree.
+    public struct PageText: Sendable, Equatable {
+        public var position: TextPosition
+        /// `PageTextCheck.wordHash` of the first and second word on the page; 0 when there was nothing to hash.
+        public var first: UInt32
+        public var second: UInt32
+
+        public init(position: TextPosition, first: UInt32, second: UInt32) {
+            self.position = position
+            self.first = first
+            self.second = second
+        }
+    }
 
     enum Code {
+        static let pageText: UInt8 = 0x82
         static let position: UInt8 = 0x80
         static let status: UInt8 = 0x81
         static let fileAck: UInt8 = 0x90
@@ -172,6 +189,10 @@ public enum DeviceMessage: Sendable, Equatable {
                 flags: DeviceStatus.Flags(rawValue: flags),
                 batteryPercent: battery <= 100 ? Int(battery) : nil
             ))
+        case Code.pageText:
+            guard reader.u8() != nil, let position = TextPosition.read(from: &reader),
+                  let first = reader.u32(), let second = reader.u32() else { return nil }
+            return .pageText(PageText(position: position, first: first, second: second))
         case Code.fileAck:
             guard let id = reader.u8(), let raw = reader.u8(), let status = FileAck.Status(rawValue: raw),
                   let next = reader.u32() else { return nil }
@@ -183,13 +204,19 @@ public enum DeviceMessage: Sendable, Equatable {
 
     /// The device's side of the wire, for tests and a simulated device.
     public func encoded(seq: UInt8) -> Data {
-        var writer = ByteWriter(capacity: 9)
+        var writer = ByteWriter(capacity: 16)
         switch self {
         case .position(let position, let reason):
             writer.u8(Code.position)
             writer.u8(seq)
             writer.u8(reason.rawValue)
             position.write(to: &writer)
+        case .pageText(let page):
+            writer.u8(Code.pageText)
+            writer.u8(0)
+            page.position.write(to: &writer)
+            writer.u32(page.first)
+            writer.u32(page.second)
         case .fileAck(let ack):
             writer.u8(Code.fileAck)
             writer.u8(ack.id)

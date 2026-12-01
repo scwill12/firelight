@@ -212,8 +212,9 @@ public struct ReadAlongSession: Sendable {
             var actions: [Action] = [.notice(.deviceStatus(status))]
             if !status.flags.contains(.bookMatches) { actions.append(.notice(.bookMismatch)) }
             return actions
-        case .fileAck:
-            // File transfer is its own conversation; the session has no part in it.
+        case .fileAck, .pageText:
+            // File transfer is its own conversation, and the page-text check is the owner's;
+            // the session has no part in either.
             return []
         case .position(let position, let reason):
             // Hearing it counts as proof the link is up, but a position from a

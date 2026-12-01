@@ -479,3 +479,96 @@ private final class Counter: @unchecked Sendable {
     var value: Int { lock.lock(); defer { lock.unlock() }; return count }
     func bump() { lock.lock(); count += 1; lock.unlock() }
 }
+
+// MARK: - Does the reader count the text the way the phone does?
+
+@Suite("Checking the reader's pages")
+struct PageTextCheckTests {
+    // The same vectors as the firmware's PageTextTest; if either side changes, both fail.
+    @Test func hashesMatchTheFirmwaresGoldenValues() {
+        func hash(_ text: String) -> UInt32 { PageTextCheck.wordHash(text.unicodeScalars) }
+        #expect(hash("hello") == 0x4f9f2cab)
+        #expect(hash("Hello,") == 0x4f9f2cab)
+        #expect(hash("well-known") == hash("wellknown"))
+        #expect(hash("wellknown") == 0x4fc0c298)
+        #expect(hash("café") == 0xf87445fd)
+        #expect(hash("1984") == 0x15475523)
+        #expect(hash("the") == 0xb40eb21c)
+        #expect(hash("…") == 0)
+        #expect(hash("") == 0)
+    }
+
+    @Test func theMessageMatchesTheFirmwaresGoldenBytes() throws {
+        let golden = Data([0x82, 0x00, 0x03, 0x00, 0xd2, 0x04, 0x00, 0x00,
+                           0xab, 0x2c, 0x9f, 0x4f, 0x93, 0xe8, 0xa3, 0x37])
+        let message = try #require(DeviceMessage.decode(golden))
+        let page = DeviceMessage.PageText(position: TextPosition(spine: 3, offset: 1234), first: 0x4f9f2cab, second: 0x37a3e893)
+        #expect(message == .pageText(page))
+        #expect(DeviceMessage.pageText(page).encoded(seq: 0) == golden)
+        #expect(DeviceMessage.decode(golden.prefix(10)) == nil)
+    }
+
+    private func document(_ text: String, spine: UInt16 = 0) -> AlignmentBuilder.Document {
+        .init(spine: spine, text: .init(text: Array(text.unicodeScalars), idOffsets: [:], blockBoundaries: [0]))
+    }
+
+    private func page(_ offset: UInt32, _ first: String, _ second: String, spine: UInt16 = 0) -> DeviceMessage.PageText {
+        .init(
+            position: TextPosition(spine: spine, offset: offset),
+            first: PageTextCheck.wordHash(first.unicodeScalars), second: PageTextCheck.wordHash(second.unicodeScalars)
+        )
+    }
+
+    @Test func aPageThatStartsWhereTheTextSaysAgrees() {
+        let text = "It was a bright cold day in April, and the clocks were striking thirteen."
+        let check = PageTextCheck(documents: [document(text)])
+        let offset = UInt32(text.distance(from: text.startIndex, to: text.range(of: "bright")!.lowerBound))
+        #expect(check.check(page(offset, "bright", "cold")) == .agrees)
+        // A line that begins a character early, on the space before the word, still agrees.
+        #expect(check.check(page(offset - 1, "bright", "cold")) == .agrees)
+        // The second word is enough when the first is a drop cap's remainder.
+        #expect(check.check(page(offset, "xq", "cold")) == .agrees)
+    }
+
+    @Test func aPageThatStartsFarFromWhereTheTextSaysDoesNot() {
+        let words = (0..<400).map { "w\($0 * 7919 % 10007)q" }
+        let text = words.joined(separator: " ")
+        let check = PageTextCheck(documents: [document(text)])
+        let target = 200
+        let offset = UInt32(words[..<target].reduce(0) { $0 + $1.count + 1 })
+        #expect(check.check(page(offset, words[target], words[target + 1])) == .agrees)
+        // The reader's offset is 90 characters too early: its words are not here.
+        #expect(check.check(page(offset - 90, words[target], words[target + 1])) == .disagrees)
+        // Too late, likewise.
+        #expect(check.check(page(offset + 400, words[target], words[target + 1])) == .disagrees)
+    }
+
+    @Test func hyphenatedWordsMatchEitherLayout() {
+        let text = "She was a well-known author of many books"
+        let check = PageTextCheck(documents: [document(text)])
+        let offset = UInt32(text.distance(from: text.startIndex, to: text.range(of: "well")!.lowerBound))
+        #expect(check.check(page(offset, "well-known", "author")) == .agrees)
+        // Laid out across a line break, the page can begin at "known".
+        let known = UInt32(text.distance(from: text.startIndex, to: text.range(of: "known")!.lowerBound))
+        #expect(check.check(page(known, "known", "author")) == .agrees)
+    }
+
+    @Test func nothingToCompareIsUnknownNotAFailure() {
+        let check = PageTextCheck(documents: [document("hello world")])
+        #expect(check.check(.init(position: TextPosition(spine: 0, offset: 0), first: 0, second: 0)) == .unknown)
+        #expect(check.check(page(0, "hello", "world", spine: 9)) == .unknown)
+    }
+
+    @Test func oneOddPageIsForgivenButARunOfThemIsNot() {
+        var tally = PageAgreement()
+        tally.record(.agrees); tally.record(.agrees)
+        #expect(tally.verdict == .unknown)           // too early to say
+        tally.record(.agrees); tally.record(.disagrees)
+        #expect(tally.verdict == .agrees)
+        tally.record(.unknown)                        // does not count either way
+        #expect(tally.checked == 4)
+        for _ in 0..<4 { tally.record(.disagrees) }
+        #expect(tally.verdict == .disagrees)
+        #expect(tally.agreed == 3)
+    }
+}

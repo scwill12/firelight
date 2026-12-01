@@ -212,6 +212,7 @@ struct X4Sheet: View {
                 if let battery = x4.radio.status?.batteryPercent {
                     LabeledContent(L("Battery"), value: "\(battery)%")
                 }
+                pageAgreementRow
                 Button(L("Stop reading along"), role: .destructive) { x4.stopReadAlong() }
             } else {
                 Button {
@@ -228,6 +229,20 @@ struct X4Sheet: View {
             Text(L("Read along"))
         } footer: {
             Text(L("Play the audiobook as usual. The reader turns its pages to match, and turning a page on the reader moves the audio."))
+        }
+    }
+
+    @ViewBuilder
+    private var pageAgreementRow: some View {
+        let tally = x4.pageAgreement
+        switch tally.verdict {
+        case .unknown:
+            EmptyView()
+        case .agrees:
+            LabeledContent(L("Page check"), value: L("\(tally.agreed) of \(tally.checked) pages agree"))
+        case .disagrees:
+            Label(L("The reader's pages don't line up with the book text. Sync may be off."), systemImage: "exclamationmark.triangle")
+                .foregroundStyle(Palette.destructive)
         }
     }
 

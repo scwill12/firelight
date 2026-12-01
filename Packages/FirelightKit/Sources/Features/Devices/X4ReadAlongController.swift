@@ -53,6 +53,9 @@ public final class X4ReadAlongController {
         case failed(String)
     }
 
+    /// How the pages the reader has drawn compare with the phone's own text.
+    public private(set) var pageAgreement = PageAgreement()
+
     public private(set) var syncCheck: SyncCheck = .idle
     /// The saved result for the book on the sheet, or nil if it has never been checked.
     public private(set) var syncReport: AlignmentReport?
@@ -115,6 +118,9 @@ public final class X4ReadAlongController {
     @ObservationIgnored private var lastFileActivity: TimeInterval = 0
     @ObservationIgnored private var jumpWatch: Task<Void, Never>?
     @ObservationIgnored private var checkTask: Task<Void, Never>?
+    @ObservationIgnored private var pageCheck: PageTextCheck?
+    @ObservationIgnored private var pageCheckBuild: Task<Void, Never>?
+    @ObservationIgnored private var warnedAboutPages = false
     @ObservationIgnored private let verifiedDirectory: URL
     @ObservationIgnored private var audioTracks: @MainActor (String) async -> [SpeechClipTranscriber.Track] = { _ in [] }
     /// Asks a transcription server for the words of a book. Nil when none is set up or it has nothing yet.
@@ -159,6 +165,8 @@ public final class X4ReadAlongController {
             if case .fileAck(let ack) = message {
                 activeSender?.handle(ack)
                 lastFileActivity = ProcessInfo.processInfo.systemUptime
+            } else if case .pageText(let page) = message {
+                handlePageText(page)
             } else {
                 feed(.device(message))
             }
@@ -656,6 +664,7 @@ public final class X4ReadAlongController {
         do {
             let map = try await alignmentMap(epubFile: ebookFile, audio: audio, window: window)
             session = ReadAlongSession(map: map, epubBytes: map.epubBytes)
+            beginPageCheck(ebookFile: ebookFile)
             audioID = audio.id
             observer.reset()
             isReadingAlong = true
@@ -677,8 +686,37 @@ public final class X4ReadAlongController {
         radio.send(.bye)
         radio.disconnect()
         session = nil
+        pageCheckBuild?.cancel()
+        pageCheckBuild = nil
+        pageCheck = nil
         isReadingAlong = false
         notice = nil
+    }
+
+    // MARK: - Do the reader and the phone count the text alike?
+
+    /// Reads the book's text so each page the reader reports can be compared with it.
+    /// Done in the background; pages that arrive before it is ready are not counted.
+    private func beginPageCheck(ebookFile: URL) {
+        pageCheckBuild?.cancel()
+        pageAgreement = PageAgreement()
+        warnedAboutPages = false
+        pageCheck = nil
+        pageCheckBuild = Task { [weak self] in
+            guard let book = try? await EPUBSpineText.book(fileURL: ebookFile), !Task.isCancelled else { return }
+            let documents = book.documents
+            let check = await Task.detached(priority: .utility) { PageTextCheck(documents: documents) }.value
+            self?.pageCheck = check
+        }
+    }
+
+    private func handlePageText(_ page: DeviceMessage.PageText) {
+        guard let pageCheck else { return }
+        pageAgreement.record(pageCheck.check(page))
+        if pageAgreement.verdict == .disagrees, !warnedAboutPages {
+            warnedAboutPages = true
+            show(L("The reader and this phone disagree about where pages begin in this book, so pages may be off."))
+        }
     }
 
     private func startLoop() {
