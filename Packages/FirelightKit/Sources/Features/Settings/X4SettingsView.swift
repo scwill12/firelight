@@ -113,11 +113,11 @@ struct X4SettingsView: View {
             case .ok(let message): Text(message).font(.footnote).foregroundStyle(Palette.secondaryText)
             case .failed(let message): Text(message).font(.footnote).foregroundStyle(Palette.destructive)
             }
-            Toggle(L("Transcribe the whole book"), isOn: $settings.wholeBook)
+            Toggle(L("Exact page turns (transcribe the whole book)"), isOn: $settings.wholeBook)
         } header: {
             Text(L("Transcription server"))
         } footer: {
-            Text(L("Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself. The token is sent with every request, so use an http address only on your own network."))
+            Text(L("Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself. The token is sent with every request, so use an http address only on your own network. Exact page turns need every word transcribed, which takes the server much longer than a quick check."))
         }
     }
 

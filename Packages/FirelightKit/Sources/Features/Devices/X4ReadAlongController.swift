@@ -170,6 +170,7 @@ public final class X4ReadAlongController {
                 lastFileActivity = ProcessInfo.processInfo.systemUptime
             } else if case .pageText(let page) = message {
                 handlePageText(page)
+                feed(.device(message))
             } else {
                 feed(.device(message))
             }
@@ -576,6 +577,26 @@ public final class X4ReadAlongController {
         if checkTask == nil { syncCheck = .idle }
     }
 
+    /// The report is always kept. A map is kept only when it was built from matches: for a book the
+    /// narrator did not read the estimate stays, and a checked map from an earlier run is removed so it
+    /// cannot outlive the finding that the books differ.
+    private func saveCheckedMap(
+        _ map: AlignmentMap, report: AlignmentReport, audio: LibraryItemSummary, bytes: UInt32,
+        window: (start: Double, end: Double)
+    ) throws {
+        try FileManager.default.createDirectory(at: verifiedDirectory, withIntermediateDirectories: true)
+        let key = checkedKey(audio: audio, bytes: bytes, window: window)
+        let mapFile = verifiedDirectory.appendingPathComponent(key + ".align")
+        if report.verdict == .notTheSameBook {
+            try? FileManager.default.removeItem(at: mapFile)
+        } else {
+            try map.encoded().write(to: mapFile, options: .atomic)
+        }
+        try JSONEncoder().encode(report).write(
+            to: verifiedDirectory.appendingPathComponent(key + ".report.json"), options: .atomic
+        )
+    }
+
     private func runSyncCheck(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) async {
         do {
             let bytes = Self.byteCount(ebookFile)
@@ -601,6 +622,20 @@ public final class X4ReadAlongController {
             } catch {
                 // An unreachable or failing server is not the end of the check: the phone can listen itself.
                 heardFromServer = nil
+            }
+            if let remote = heardFromServer, remote.windows == nil {
+                // The whole book was transcribed: line every word up with the ebook, which is what
+                // makes a page turn land on the last word rather than near it.
+                syncCheck = .running(done: 0, total: 0, matched: 0, source: .server)
+                let documents = estimate.book.documents
+                let words = remote.words
+                let output = try await Task.detached(priority: .userInitiated) {
+                    try FullAligner.align(transcript: words, documents: documents, durationMs: durationMs, epubBytes: bytes)
+                }.value
+                try saveCheckedMap(output.map, report: output.report, audio: audio, bytes: bytes, window: window)
+                syncReport = output.report
+                syncCheck = .finished(output.report, .server)
+                return
             }
             if let remote = heardFromServer {
                 source = .server
@@ -652,20 +687,7 @@ public final class X4ReadAlongController {
                 }
             )
 
-            // The report is always kept. A map is kept only when it was built from matches: for a
-            // book the narrator did not read the estimate stays, and a checked map from an earlier
-            // run is removed so it cannot outlive the finding that the books differ.
-            try FileManager.default.createDirectory(at: verifiedDirectory, withIntermediateDirectories: true)
-            let key = checkedKey(audio: audio, bytes: bytes, window: window)
-            let mapFile = verifiedDirectory.appendingPathComponent(key + ".align")
-            if output.report.verdict == .notTheSameBook {
-                try? FileManager.default.removeItem(at: mapFile)
-            } else {
-                try output.map.encoded().write(to: mapFile, options: .atomic)
-            }
-            try JSONEncoder().encode(output.report).write(
-                to: verifiedDirectory.appendingPathComponent(key + ".report.json"), options: .atomic
-            )
+            try saveCheckedMap(output.map, report: output.report, audio: audio, bytes: bytes, window: window)
             syncReport = output.report
             syncCheck = .finished(output.report, source)
         } catch is CancellationError {
@@ -781,12 +803,18 @@ public final class X4ReadAlongController {
         case .noMap: self.notice = L("The reader has no alignment map for this book. Send it again from Firelight.")
         case .bookMismatch: self.notice = L("The book open on the reader isn't this one.")
         case .deviceStatus(let status):
-            if status.flags.contains(.bookMatches) { self.notice = nil }
+            if status.flags.contains(.bookMatches), !status.flags.contains(.mapStale) { self.notice = nil }
         case .jumpedToReader:
             jumpWatch?.cancel()
             show(L("Jumped to the X4's page."))
         case .cannotAct:
             show(L("Not ready yet. Try again in a moment."))
+        case .resynced:
+            show(L("The X4 had fallen behind. Moved it to the audio."))
+        case .cannotKeepUp:
+            show(L("The X4 keeps falling out of step. Check the sync, then send the book again."))
+        case .mapStale:
+            self.notice = L("The reader has an older map. Send the book to it again for exact page turns.")
         }
     }
 }

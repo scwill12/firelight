@@ -23,12 +23,19 @@ public struct AlignmentReport: Sendable, Equatable, Codable {
     public var longestGapMs: UInt32
     /// Nine in ten held-back clips landed within this. Absent in reports saved before it existed.
     public var p90ErrorMs: UInt32?
+    /// Set when every word of the book was lined up with a full transcript: how many words found a
+    /// match, out of how many. Nil for a map built from sampled clips.
+    public var wordsMatched: Int?
+    public var wordsTotal: Int?
 
     public init(
         verdict: Verdict, clipsTried: Int, clipsMatched: Int, anchorsUsed: Int, heldOut: Int,
-        medianErrorMs: UInt32?, worstErrorMs: UInt32?, longestGapMs: UInt32, p90ErrorMs: UInt32? = nil
+        medianErrorMs: UInt32?, worstErrorMs: UInt32?, longestGapMs: UInt32, p90ErrorMs: UInt32? = nil,
+        wordsMatched: Int? = nil, wordsTotal: Int? = nil
     ) {
         self.p90ErrorMs = p90ErrorMs
+        self.wordsMatched = wordsMatched
+        self.wordsTotal = wordsTotal
         self.verdict = verdict
         self.clipsTried = clipsTried
         self.clipsMatched = clipsMatched

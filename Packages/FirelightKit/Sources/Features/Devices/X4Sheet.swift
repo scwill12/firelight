@@ -100,17 +100,32 @@ struct X4Sheet: View {
 
     @ViewBuilder
     private func reportRows(_ report: AlignmentReport) -> some View {
+        let wordByWord = report.wordsTotal != nil
         switch report.verdict {
         case .verified:
-            Label(L("Checked against the narration"), systemImage: "checkmark.seal.fill")
+            Label(wordByWord ? L("Checked word by word") : L("Checked against the narration"), systemImage: "checkmark.seal.fill")
                 .foregroundStyle(Palette.accent)
         case .approximate:
-            Label(L("Built from the narration, with some checks missed"), systemImage: "exclamationmark.triangle")
+            Label(
+                wordByWord ? L("Built word by word, with gaps") : L("Built from the narration, with some checks missed"),
+                systemImage: "exclamationmark.triangle"
+            )
         case .notTheSameBook:
             Label(L("Doesn't match this ebook"), systemImage: "xmark.octagon")
                 .foregroundStyle(Palette.destructive)
         }
-        if let median = report.medianErrorMs, let worst = report.worstErrorMs, report.verdict != .notTheSameBook {
+        if let matched = report.wordsMatched, let total = report.wordsTotal, report.verdict != .notTheSameBook {
+            Text(L("\(matched) of \(total) words matched to the narration"))
+                .font(.footnote)
+                .foregroundStyle(Palette.secondaryText)
+        }
+        if wordByWord, let median = report.medianErrorMs, let worst = report.worstErrorMs, report.verdict != .notTheSameBook {
+            let typical = String(format: "%.1f", Double(median) / 1000)
+            let far = String(format: "%.1f", Double(worst) / 1000)
+            Text(L("Stretches hidden from the map were placed within \(far) s, typically \(typical) s."))
+                .font(.footnote)
+                .foregroundStyle(Palette.secondaryText)
+        } else if let median = report.medianErrorMs, let worst = report.worstErrorMs, report.verdict != .notTheSameBook {
             let typical = Int((median + 500) / 1000)
             let far = Int((worst + 500) / 1000)
             Text(report.verdict == .verified
@@ -216,6 +231,10 @@ struct X4Sheet: View {
                 LabeledContent(L("Reader"), value: stateText)
                 if let battery = x4.radio.status?.batteryPercent {
                     LabeledContent(L("Battery"), value: "\(battery)%")
+                }
+                if x4.radio.status?.flags.contains(.mapStale) == true {
+                    Label(L("The reader has an older map. Send the book to it again for exact page turns."), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Palette.destructive)
                 }
                 pageAgreementRow
                 Button(L("Stop reading along"), role: .destructive) { x4.stopReadAlong() }

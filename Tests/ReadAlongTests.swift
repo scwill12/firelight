@@ -549,7 +549,7 @@ struct ReadAlongSessionTests {
         _ = session.handle(.player(playing(at: 5_000, rate: 1.5), .started), now: 0)
         let messages = sent(session.handle(.link(.ready), now: 100))
         #expect(messages.count == 2)
-        #expect(messages.first == .hello(epubBytes: 55))
+        #expect(messages.first == .hello(epubBytes: 55, mapChecksum: try makeMap().checksum))
         #expect(messages.last == .play(.init(audioMs: 5_000, position: .init(spine: 0, offset: 500), rate: 1.5)))
     }
 
@@ -625,7 +625,7 @@ struct ReadAlongSessionTests {
         #expect(session.handle(.player(playing(at: 49_000), .progress), now: 9_000).isEmpty)
 
         let messages = sent(session.handle(.link(.ready), now: 10_000))
-        #expect(messages.first == .hello(epubBytes: 55))
+        #expect(messages.first == .hello(epubBytes: 55, mapChecksum: try makeMap().checksum))
         #expect(messages.last == .play(.init(audioMs: 49_000, position: .init(spine: 1, offset: 475), rate: 1)))
     }
 
@@ -1166,5 +1166,113 @@ struct ConnectionOfferTests {
         #expect(ask(asked: ["b"]))
         #expect(!ask(refused: ["a"]))
         #expect(ask(refused: ["b"]))
+    }
+}
+
+
+// MARK: - Is the reader where the audio is?
+
+@Suite("Watching the reader")
+struct ReaderWatchTests {
+    private func ready() throws -> ReadAlongSession {
+        var session = ReadAlongSession(map: try makeMap(), epubBytes: 55)
+        _ = session.handle(.link(.ready), now: 0)
+        return session
+    }
+
+    private func playing(_ ms: UInt32) -> ReadAlongSession.Player { .init(isPlaying: true, bookTimeMs: ms, rate: 1) }
+
+    private func page(_ spine: UInt16, _ offset: UInt32) -> DeviceMessage {
+        .pageText(.init(position: .init(spine: spine, offset: offset), first: 1, second: 2))
+    }
+
+    @Test func helloCarriesTheFingerprintOfTheMapInUse() throws {
+        var session = ReadAlongSession(map: try makeMap(), epubBytes: 55)
+        let actions = session.handle(.link(.ready), now: 0)
+        guard case .send(.hello(let bytes, let checksum)) = actions.first else { Issue.record("no hello"); return }
+        #expect(bytes == 55)
+        #expect(checksum == (try makeMap().checksum))
+        #expect(checksum != 0)
+        #expect(checksum != (try makeMap(duration: 90_000)).checksum)
+    }
+
+    @Test func helloRoundTripsAndAnOldOneStillDecodes() throws {
+        let data = PhoneMessage.hello(epubBytes: 4_321_000, mapChecksum: 0xDEADBEEF).encoded(seq: 7)
+        #expect(data.count == 11)
+        let decoded = try #require(PhoneMessage.decode(data))
+        #expect(decoded.message == .hello(epubBytes: 4_321_000, mapChecksum: 0xDEADBEEF))
+        let old = Data([0x01, 7, 0x01, 0x28, 0xB1, 0x41, 0x00])
+        #expect(PhoneMessage.decode(old)?.message == .hello(epubBytes: 0x41B128, mapChecksum: 0))
+    }
+
+    @Test func aReaderOnTheRightPageIsLeftAlone() throws {
+        var session = try ready()
+        // Audio at 20 s is offset 2,000 of spine 0; the reader shows the page that starts at 1,500 (15 s).
+        _ = session.handle(.player(playing(20_000), .started), now: 0)
+        _ = session.handle(.device(page(0, 1_500)), now: 100)
+        #expect(session.handle(.tick, now: 8_000).allSatisfy { if case .send(.goTo) = $0 { false } else { true } })
+    }
+
+    @Test func aReaderMinutesBehindIsMovedAndToldSo() throws {
+        var session = try ready()
+        _ = session.handle(.player(playing(5_000), .started), now: 0)
+        _ = session.handle(.device(page(0, 100)), now: 50)            // pages of about 2 s each
+        _ = session.handle(.device(page(0, 300)), now: 100)           // shows 3 s into the book
+        _ = session.handle(.player(playing(90_000), .seeked), now: 200) // the audio is now far ahead (spine 1)
+        let early = session.handle(.tick, now: 3_000)                   // too soon: the page may still be drawing
+        #expect(!early.contains(.send(.goTo)))
+        let actions = session.handle(.tick, now: 8_000)
+        #expect(actions.contains(.send(.goTo)))
+        #expect(actions.contains(.notice(.resynced)))
+    }
+
+    @Test func aReaderAheadOfTheAudioIsMovedBack() throws {
+        var session = try ready()
+        _ = session.handle(.player(playing(5_000), .started), now: 0)
+        _ = session.handle(.device(page(1, 400)), now: 100)            // 48 s into the audio
+        #expect(session.handle(.tick, now: 8_000).contains(.send(.goTo)))
+    }
+
+    @Test func pausedAudioLeavesTheReaderToTheListener() throws {
+        var session = try ready()
+        _ = session.handle(.player(.init(isPlaying: false, bookTimeMs: 90_000, rate: 1), .paused), now: 0)
+        _ = session.handle(.device(page(0, 100)), now: 100)
+        #expect(!session.handle(.tick, now: 30_000).contains(.send(.goTo)))
+    }
+
+    @Test func corrections_areSpacedOutAndGiveUpRatherThanFight() throws {
+        var session = try ready()
+        _ = session.handle(.player(playing(5_000), .started), now: 0)
+        _ = session.handle(.device(page(0, 100)), now: 50)
+        _ = session.handle(.device(page(0, 300)), now: 100)
+        _ = session.handle(.player(playing(90_000), .seeked), now: 200)
+        var moved = 0
+        var gaveUp = false
+        // The reader never moves: every correction is ignored.
+        for step in 1...12 {
+            let actions = session.handle(.tick, now: UInt64(8_000 + step * 21_000))
+            if actions.contains(.send(.goTo)) { moved += 1 }
+            if actions.contains(.notice(.cannotKeepUp)) { gaveUp = true }
+        }
+        #expect(moved == 3)
+        #expect(gaveUp)
+        // Within one spacing, only one correction.
+        var fresh = try ready()
+        _ = fresh.handle(.player(playing(5_000), .started), now: 0)
+        _ = fresh.handle(.device(page(0, 100)), now: 50)
+        _ = fresh.handle(.device(page(0, 300)), now: 100)
+        _ = fresh.handle(.player(playing(90_000), .seeked), now: 200)
+        let first = fresh.handle(.tick, now: 8_000)
+        let second = fresh.handle(.tick, now: 9_000)
+        #expect(first.contains(.send(.goTo)))
+        #expect(!second.contains(.send(.goTo)))
+    }
+
+    @Test func aStaleMapOnTheReaderIsReported() throws {
+        var session = try ready()
+        let status = DeviceStatus(flags: [.mapLoaded, .bookMatches, .mapStale], batteryPercent: 80)
+        #expect(session.handle(.device(.status(status)), now: 1).contains(.notice(.mapStale)))
+        let fine = DeviceStatus(flags: [.mapLoaded, .bookMatches], batteryPercent: 80)
+        #expect(!session.handle(.device(.status(fine)), now: 2).contains(.notice(.mapStale)))
     }
 }

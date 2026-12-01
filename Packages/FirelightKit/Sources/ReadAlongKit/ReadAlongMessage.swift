@@ -24,8 +24,9 @@ public struct PlaybackState: Sendable, Equatable {
 /// Every message fits in 20 bytes, the default ATT payload, so none depends on
 /// a larger MTU having been negotiated.
 public enum PhoneMessage: Sendable, Equatable {
-    /// First message of a session: who is talking and which book it is about.
-    case hello(epubBytes: UInt32)
+    /// First message of a session: which book it is about, and which map the phone is using
+    /// (its checksum, 0 for none), so a reader holding a different one can tell.
+    case hello(epubBytes: UInt32, mapChecksum: UInt32 = 0)
     case play(PlaybackState)
     case pause(PlaybackState)
     case seek(PlaybackState)
@@ -54,11 +55,12 @@ public enum PhoneMessage: Sendable, Equatable {
     public func encoded(seq: UInt8) -> Data {
         var writer = ByteWriter(capacity: 14)
         switch self {
-        case .hello(let epubBytes):
+        case .hello(let epubBytes, let mapChecksum):
             writer.u8(Code.hello)
             writer.u8(seq)
             writer.u8(Self.protocolVersion)
             writer.u32(epubBytes)
+            writer.u32(mapChecksum)
         case .play(let state): Self.write(Code.play, seq, state, to: &writer)
         case .pause(let state): Self.write(Code.pause, seq, state, to: &writer)
         case .seek(let state): Self.write(Code.seek, seq, state, to: &writer)
@@ -97,7 +99,8 @@ public enum PhoneMessage: Sendable, Equatable {
         switch code {
         case Code.hello:
             guard let version = reader.u8(), version == protocolVersion, let bytes = reader.u32() else { return nil }
-            return (seq, .hello(epubBytes: bytes))
+            // The original 7-byte hello carried no checksum.
+            return (seq, .hello(epubBytes: bytes, mapChecksum: reader.u32() ?? 0))
         case Code.play: return state().map { (seq, .play($0)) }
         case Code.pause: return state().map { (seq, .pause($0)) }
         case Code.seek: return state().map { (seq, .seek($0)) }
@@ -124,6 +127,8 @@ public struct DeviceStatus: Sendable, Equatable {
         public static let following = Flags(rawValue: 1 << 2)
         /// The link dropped and the device stopped guessing; it shows a marker.
         public static let frozen = Flags(rawValue: 1 << 3)
+        /// The map on the device is not the one the phone is using, so the device follows the phone's own positions.
+        public static let mapStale = Flags(rawValue: 1 << 4)
     }
 
     public var flags: Flags

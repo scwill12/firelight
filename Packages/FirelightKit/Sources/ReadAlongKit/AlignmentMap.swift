@@ -72,6 +72,13 @@ public struct AlignmentMap: Sendable, Equatable {
 
     public var isEmpty: Bool { entries.isEmpty }
 
+    /// A fingerprint of the whole map: the CRC-32 that ends its file. The phone says which map it is using by
+    /// this, and a reader holding another one knows not to trust it.
+    public var checksum: UInt32 {
+        let data = encoded()
+        return data.suffix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * UInt32($1.offset)) }
+    }
+
     /// The same map with different flags. Entries are already known to be in order.
     public func with(flags newFlags: Flags) -> AlignmentMap {
         (try? AlignmentMap(flags: newFlags, durationMs: durationMs, epubBytes: epubBytes, entries: entries)) ?? self

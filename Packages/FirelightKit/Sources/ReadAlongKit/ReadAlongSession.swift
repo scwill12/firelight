@@ -88,6 +88,12 @@ public struct ReadAlongSession: Sendable {
         /// A request was made with nothing to act on: no map, or nothing playing.
         case cannotAct
         case deviceStatus(DeviceStatus)
+        /// The reader had fallen away from the audio, and was moved back.
+        case resynced
+        /// The reader keeps falling away even after being moved. Something else is wrong.
+        case cannotKeepUp
+        /// The reader holds a different map from the one the phone is using.
+        case mapStale
     }
 
     public enum Action: Sendable, Equatable {
@@ -108,11 +114,22 @@ public struct ReadAlongSession: Sendable {
     private var announced = false
     /// A `where` is out and its answer should move the audio, playing or not.
     private var awaitingReport = false
+    private var mapChecksum: UInt32
+    /// The page the reader last said it drew, and when the phone heard it.
+    private var readerPosition: TextPosition?
+    private var readerSeenAt: UInt64 = 0
+    /// How much narration a page of this book holds, from the last two pages the reader reported.
+    private var pageSpanMs: UInt64 = 90_000
+    private var previousReaderTimeMs: UInt32?
+    private var lastResyncAt: UInt64?
+    private var recentResyncs: [UInt64] = []
+    private var givenUpWatching = false
 
     public init(map: AlignmentMap?, epubBytes: UInt32, configuration: Configuration = Configuration()) {
         self.map = map
         self.epubBytes = epubBytes
         self.configuration = configuration
+        mapChecksum = map?.checksum ?? 0
     }
 
     /// - Parameter now: a monotonic clock in milliseconds, such as `ContinuousClock` converted.
@@ -122,14 +139,15 @@ public struct ReadAlongSession: Sendable {
             return handleLink(newLink, now: now)
         case .map(let newMap):
             map = newMap
+            mapChecksum = newMap?.checksum ?? 0
             return []
         case .player(let state, let change):
             player = state
-            return handlePlayer(state, change: change, now: now)
+            return handlePlayer(state, change: change, now: now) + (change == .progress ? watchReader(now: now) : [])
         case .device(let message):
-            return handleDevice(message)
+            return handleDevice(message, now: now)
         case .tick:
-            return heartbeat(now: now)
+            return heartbeat(now: now) + watchReader(now: now)
         case .user(let request):
             return handleUser(request, now: now)
         }
@@ -143,9 +161,12 @@ public struct ReadAlongSession: Sendable {
             announced = false
             awaitingReport = false
             deviceStatus = nil
+            readerPosition = nil
+            recentResyncs = []
+            givenUpWatching = false
             return []
         }
-        var actions: [Action] = [.send(.hello(epubBytes: epubBytes))]
+        var actions: [Action] = [.send(.hello(epubBytes: epubBytes, mapChecksum: mapChecksum))]
         announced = true
         lastSentAt = now
         // Say where things stand right away: a device that has just joined
@@ -205,16 +226,20 @@ public struct ReadAlongSession: Sendable {
 
     // MARK: - Device
 
-    private mutating func handleDevice(_ message: DeviceMessage) -> [Action] {
+    private mutating func handleDevice(_ message: DeviceMessage, now: UInt64) -> [Action] {
         switch message {
         case .status(let status):
             deviceStatus = status
             var actions: [Action] = [.notice(.deviceStatus(status))]
             if !status.flags.contains(.bookMatches) { actions.append(.notice(.bookMismatch)) }
+            if status.flags.contains(.mapStale) { actions.append(.notice(.mapStale)) }
             return actions
-        case .fileAck, .pageText:
-            // File transfer is its own conversation, and the page-text check is the owner's;
-            // the session has no part in either.
+        case .fileAck:
+            // File transfer is its own conversation; the session has no part in it.
+            return []
+        case .pageText(let page):
+            // Every page the reader draws says where it is, which is what the watch below compares with the audio.
+            noteReaderPage(page.position, now: now)
             return []
         case .position(let position, let reason):
             // Hearing it counts as proof the link is up, but a position from a
@@ -233,5 +258,59 @@ public struct ReadAlongSession: Sendable {
             guard let map, let time = map.time(at: position) else { return [.notice(.noMap)] }
             return [.seekAudio(toMs: time)]
         }
+    }
+}
+
+// MARK: - Is the reader where the audio is?
+
+extension ReadAlongSession {
+    /// How far the reader's page may start after the audio, in milliseconds. A page that begins well in
+    /// the future of the narration is not following it.
+    static let aheadLimitMs: Int64 = 20_000
+    /// The reader must have shown a page this long before it is judged, so a page still being drawn is not.
+    static let settleMs: UInt64 = 6_000
+    /// Least time between two corrections.
+    static let resyncSpacingMs: UInt64 = 20_000
+
+    fileprivate mutating func noteReaderPage(_ position: TextPosition, now: UInt64) {
+        guard readerPosition != position else { return }
+        if let map, let time = map.time(at: position) {
+            // The gap between two pages in a row is how much narration a page holds.
+            if let previous = previousReaderTimeMs, time > previous, time - previous < 600_000 {
+                pageSpanMs = UInt64(time - previous)
+            }
+            previousReaderTimeMs = time
+        }
+        readerPosition = position
+        readerSeenAt = now
+    }
+
+    /// While the audio plays, the reader's page should be the one being read. If it is minutes behind, or
+    /// ahead, something has gone wrong that the reader cannot see (it was asleep, a message was lost, a
+    /// page took too long to draw), so put it back, and say so. A reader that will not stay put is left alone.
+    fileprivate mutating func watchReader(now: UInt64) -> [Action] {
+        guard link == .ready, announced, !givenUpWatching,
+              let player, player.isPlaying, let map, let readerPosition,
+              now &- readerSeenAt >= Self.settleMs,
+              lastResyncAt.map({ now &- $0 >= Self.resyncSpacingMs }) ?? true,
+              let readerTime = map.time(at: readerPosition)
+        else { return [] }
+
+        let difference = Int64(readerTime) - Int64(player.bookTimeMs)
+        // A page holds `pageSpanMs` of narration, so the reader is at most that far behind when it is on
+        // the right page. Half a page more than that, and never less than 45 s, is lost rather than late.
+        let behindLimit = -Int64(max(45_000, pageSpanMs * 3 / 2 + 10_000))
+        guard difference > Self.aheadLimitMs || difference < behindLimit,
+              let message = stateMessage(for: player, change: .seeked)
+        else { return [] }
+
+        lastResyncAt = now
+        recentResyncs = recentResyncs.filter { now &- $0 < 120_000 } + [now]
+        if recentResyncs.count > 3 {
+            givenUpWatching = true
+            return [.notice(.cannotKeepUp)]
+        }
+        lastSentAt = now
+        return [.send(message), .send(.goTo), .notice(.resynced)]
     }
 }

@@ -30,8 +30,8 @@ public final class TranscriberSettings {
         }
     }
 
-    /// Ask the server for the whole book rather than short windows. Slower, and
-    /// not needed for the map; it exists for people who want the full text.
+    /// Ask the server for the whole book rather than short windows. Slower, but it is what lets every
+    /// word be lined up, so a page turns as its last word is said instead of within a few seconds.
     public var wholeBook: Bool {
         didSet { defaults.set(wholeBook, forKey: Self.wholeBookKey) }
     }
@@ -51,7 +51,8 @@ public final class TranscriberSettings {
         self.defaults = defaults
         self.session = session
         address = defaults.string(forKey: Self.addressKey) ?? ""
-        wholeBook = defaults.bool(forKey: Self.wholeBookKey)
+        // On unless switched off: exact page turns need every word, not samples.
+        wholeBook = defaults.object(forKey: Self.wholeBookKey) as? Bool ?? true
         token = (try? keychain.string(for: Self.tokenKey)) ?? ""
     }
 

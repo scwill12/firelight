@@ -55,6 +55,7 @@ private struct Fixture {
         wordTimes = times
         chapterStarts = starts
         durationMs = clock + 10_000
+        book = BookWords(documents: documents)
     }
 
     /// Pronounceable nonsense, long enough that two words almost never collide.
@@ -69,7 +70,8 @@ private struct Fixture {
         return text
     }
 
-    var book: BookWords { BookWords(documents: documents) }
+    /// Built once: indexing the words of a 12,000-word book on every lookup made a test take minutes.
+    let book: BookWords
 
     /// A narrator whose recogniser drops every ninth word and mishears every thirteenth.
     func transcriber(
@@ -741,5 +743,126 @@ struct GapFillingTests {
         let report = try JSONDecoder().decode(AlignmentReport.self, from: Data(old.utf8))
         #expect(report.p90ErrorMs == nil)
         #expect(report.verdict == .approximate)
+    }
+}
+
+// MARK: - Every word, from a full transcript
+
+@Suite("Word by word")
+struct FullAlignerTests {
+    private func transcript(_ fixture: Fixture, dropping: Int = 20, mishearing: Int = 31) -> [TimedWord] {
+        zip(fixture.words, fixture.wordTimes).enumerated().compactMap { index, pair in
+            if dropping > 0, index % dropping == 0 { return nil }
+            return TimedWord(text: mishearing > 0 && index % mishearing == 0 ? "zzzz" : pair.0, startMs: pair.1)
+        }
+    }
+
+    @Test func everyWordLandsWithinAFractionOfASecond() throws {
+        let fixture = Fixture()
+        let output = try FullAligner.align(
+            transcript: transcript(fixture), documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        var worst: UInt32 = 0
+        var total: UInt64 = 0
+        for index in 0..<fixture.words.count {
+            let error = fixture.error(of: output.map, at: index)!
+            worst = max(worst, error)
+            total += UInt64(error)
+        }
+        #expect(worst < 1_200)
+        #expect(total / UInt64(fixture.words.count) < 250)
+        #expect(output.report.verdict == .verified)
+        #expect(output.report.wordsTotal == fixture.words.count)
+        #expect(Double(output.report.wordsMatched!) / Double(fixture.words.count) > 0.8)
+        #expect(output.map.flags.contains(.checked))
+    }
+
+    @Test func theMapHasFarFewerEntriesThanWords() throws {
+        let fixture = Fixture()
+        let output = try FullAligner.align(
+            transcript: transcript(fixture, dropping: 0, mishearing: 0),
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        // Words take the same time whatever their length here, which is a little off a straight line in
+        // letters, so some entries are needed; a real narrator's pace is looser still.
+        #expect(output.map.entries.count < fixture.words.count / 3)
+        for index in stride(from: 0, to: fixture.words.count, by: 97) {
+            #expect(fixture.error(of: output.map, at: index)! < 300)
+        }
+    }
+
+    @Test func textTheNarratorNeverReadDoesNotShiftTheRest() throws {
+        let fixture = Fixture()
+        // A foreword and a table of contents sit in front of the book and are never spoken.
+        let front = Fixture(seed: 55, speeds: [300], wordsPerChapter: 500).documents[0]
+        let prefixed = [AlignmentBuilder.Document(spine: 0, text: front.text)] + fixture.documents.map {
+            AlignmentBuilder.Document(spine: $0.spine + 1, text: $0.text)
+        }
+        let output = try FullAligner.align(
+            transcript: transcript(fixture), documents: prefixed, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let book = BookWords(documents: prefixed)
+        let shift = BookWords(documents: [front]).count
+        var worst: UInt32 = 0
+        for index in stride(from: 0, to: fixture.words.count, by: 41) {
+            let position = book.positions[index + shift]
+            let predicted = output.map.time(at: position)!
+            let truth = fixture.wordTimes[index]
+            worst = max(worst, predicted > truth ? predicted - truth : truth - predicted)
+        }
+        #expect(worst < 1_500)
+    }
+
+    @Test func aDifferentBookIsRefusedNotForced() throws {
+        let fixture = Fixture()
+        let other = Fixture(seed: 4242)
+        let output = try FullAligner.align(
+            transcript: transcript(other), documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(output.report.verdict == .notTheSameBook)
+        #expect(output.map.flags.contains(.estimated))
+    }
+
+    @Test func aRepeatedRefrainDoesNotPullTheAlignmentOffCourse() throws {
+        // A chorus that appears many times must not let one occurrence stand in for another.
+        let fixture = Fixture()
+        var words = fixture.words
+        let refrain = ["la", "la", "la", "la", "la", "la", "la", "la", "la", "la"]
+        for slot in stride(from: 300, to: 11_000, by: 1_500) {
+            words.replaceSubrange(slot..<(slot + refrain.count), with: refrain)
+        }
+        // Rebuild documents with the refrains in the text.
+        let rebuilt = fixture.documents.indices.map { chapter -> AlignmentBuilder.Document in
+            var text = ""
+            for index in 0..<fixture.wordsPerChapter {
+                let word = words[chapter * fixture.wordsPerChapter + index]
+                text += index % 12 == 0 ? word.prefix(1).uppercased() + word.dropFirst() : word
+                text += index % 12 == 11 ? ". " : " "
+            }
+            return .init(spine: UInt16(chapter), text: .init(text: Array(text.unicodeScalars), idOffsets: [:], blockBoundaries: [0]))
+        }
+        let heard = zip(words, fixture.wordTimes).map { TimedWord(text: $0, startMs: $1) }
+        let output = try FullAligner.align(
+            transcript: heard, documents: rebuilt, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let book = BookWords(documents: rebuilt)
+        var worst: UInt32 = 0
+        for index in stride(from: 0, to: words.count, by: 53) {
+            let predicted = output.map.time(at: book.positions[index])!
+            let truth = fixture.wordTimes[index]
+            worst = max(worst, predicted > truth ? predicted - truth : truth - predicted)
+        }
+        #expect(worst < 1_000)
+    }
+
+    @Test func aLongBookIsAlignedInReasonableTime() throws {
+        let fixture = Fixture(seed: 9, speeds: [380, 410, 360], wordsPerChapter: 40_000)   // 120,000 words
+        let start = ContinuousClock.now
+        let output = try FullAligner.align(
+            transcript: transcript(fixture), documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let elapsed = ContinuousClock.now - start
+        #expect(elapsed < .seconds(30))
+        #expect(output.report.verdict == .verified)
     }
 }
