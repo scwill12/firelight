@@ -54,6 +54,13 @@ struct X4SettingsView: View {
                 } label: {
                     Label(L("Look for a reader"), systemImage: "dot.radiowaves.left.and.right")
                 }
+                if x4.radio.state == .scanning, x4.radio.discovered.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(L("Looking for the reader…"))
+                            .foregroundStyle(Palette.secondaryText)
+                    }
+                }
                 ForEach(x4.radio.discovered) { reader in
                     Button(reader.name) { x4.radio.pair(reader) }
                 }

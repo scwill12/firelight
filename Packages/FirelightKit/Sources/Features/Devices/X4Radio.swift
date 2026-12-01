@@ -48,6 +48,8 @@ public final class X4Radio: NSObject {
     @ObservationIgnored private var events: CBCharacteristic?
     @ObservationIgnored private var fileCharacteristic: CBCharacteristic?
     @ObservationIgnored private var wantsConnection = false
+    /// A scan asked for before Bluetooth finished starting; begun as soon as it does.
+    @ObservationIgnored private var wantsScan = false
     @ObservationIgnored private var sequence: UInt8 = 0
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -85,12 +87,19 @@ public final class X4Radio: NSObject {
     public func scan() {
         activate()
         discovered = []
+        wantsScan = true
+        // A central made a moment ago is still starting; the state callback begins the scan.
         guard central?.state == .poweredOn else { return }
-        central?.scanForPeripherals(withServices: [serviceID])
+        beginScan()
+    }
+
+    private func beginScan() {
+        central?.scanForPeripherals(withServices: [serviceID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         state = .scanning
     }
 
     public func stopScan() {
+        wantsScan = false
         central?.stopScan()
         if state == .scanning { state = peripheral == nil ? .idle : .connecting }
     }
@@ -207,7 +216,7 @@ extension X4Radio: CBCentralManagerDelegate {
             switch central.value.state {
             case .poweredOn:
                 if state == .unavailable(.off) || state == .unavailable(.notAllowed) { state = .idle }
-                if wantsConnection || saved != nil { connect() }
+                if wantsScan { beginScan() } else if wantsConnection || saved != nil { connect() }
             case .unauthorized:
                 state = .unavailable(.notAllowed)
             case .unsupported:
