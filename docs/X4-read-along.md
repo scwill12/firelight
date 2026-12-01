@@ -20,9 +20,39 @@ messages. `ReadAlongKit` holds the phone's side of all three.
 | Messages and the GATT service | `ReadAlongKit/ReadAlongMessage.swift` |
 | When to send what | `ReadAlongKit/ReadAlongSession.swift`, `PlayerObserver.swift` |
 | Sending files | `ReadAlongKit/X4Uploader.swift` |
+| Listening to the audiobook to make the map exact | `ReadAlongKit/BookWords.swift`, `TranscriptMatcher.swift`, `AlignmentRefiner.swift`, `AlignmentVerifier.swift`; the phone's recogniser is `Features/Devices/SpeechClipTranscriber.swift` |
+| Using a transcription server instead | `ReadAlongKit/TranscriberClient.swift`, `TranscriptSlicer.swift`, `Features/Devices/TranscriberSettings.swift`, and the server in `tools/transcriber` |
+| Checking the reader counts text as the phone does | `ReadAlongKit/PageTextCheck.swift` |
 | EPUB spine and text | `ReaderKit/EPUBSpineText.swift` |
 | Bluetooth central | `Features/Devices/X4Radio.swift` |
 | Glue | `Features/Devices/X4ReadAlongController.swift`, `X4Sheet.swift`, `Settings/X4SettingsView.swift` |
+
+## How the map is made exact, and checked
+
+An estimate from text length is only a guess. **Check the sync** (on the book's
+X4 sheet) replaces it with measurements:
+
+1. Short clips of the audio are turned into words with their times, by the
+   phone's own on-device speech recogniser or by a transcription server.
+2. Each clip is searched for in the ebook's words. Three consecutive words that
+   agree vote for a place; the clip counts only when enough of it is explained
+   and no other place explains it nearly as well (`TranscriptMatcher`).
+3. Matches that cannot all be true together are dropped (`AlignmentRefiner`:
+   text and time must both move forward), and the rest become the map's anchors.
+4. Every fourth matched clip is **held back** and used to test the finished map.
+   The report says how far the map put those clips from where they really were.
+   Clips near a chapter edge are never held back, since what sits between two
+   chapters is exactly what a neighbour cannot predict. The map that ships is
+   built from all clips, so the reported error is a ceiling.
+5. If too little of the audio is found in the text the report says the books
+   do not match (a different edition, an abridgement) and the estimate is kept.
+
+A checked map is kept in Application Support, not Caches. `AlignmentMap.Flags.checked`
+marks it; the reader ignores that bit.
+
+While reading along, the reader sends `PAGE_TEXT` for each page, the phone
+compares it with its own text (`PageTextCheck`) and warns when several of the
+latest pages disagree. See the firmware's `docs/read-along.md`.
 
 ## Things worth knowing
 
