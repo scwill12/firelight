@@ -3223,6 +3223,17 @@
         }
       }
     },
+    "On the reader, open File Transfer and join your Wi-Fi. Then scan the code it shows. Books are sent over Wi-Fi while that screen is open." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On the reader, open File Transfer and join your Wi-Fi. Then scan the code it shows. Books are sent over Wi-Fi while that screen is open."
+          }
+        }
+      }
+    },
     "On the reader, turn on Read Along in Settings and open a book. It shows up here while the book is open." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3333,6 +3344,28 @@
         }
       }
     },
+    "Scan the code on the reader" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan the code on the reader"
+          }
+        }
+      }
+    },
+    "Scan the reader" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan the reader"
+          }
+        }
+      }
+    },
     "Send to the reader" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3417,6 +3450,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Stop reading along"
+          }
+        }
+      }
+    },
+    "That code isn't a reader's address. Scan the one on the File Transfer screen." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "That code isn't a reader's address. Scan the one on the File Transfer screen."
           }
         }
       }

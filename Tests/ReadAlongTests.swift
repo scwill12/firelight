@@ -848,3 +848,27 @@ struct PlayerObserverTests {
         #expect(observer.observe(sample(false, -4, at: 0)).0.bookTimeMs == 0)
     }
 }
+
+// MARK: - Scanning the reader's code
+
+@Suite("The reader's QR code")
+struct X4ReaderCodeTests {
+    @Test("The address on the File Transfer screen is accepted")
+    func accepted() {
+        #expect(X4ReaderCode.host(fromScanned: "http://192.168.4.192/") == "192.168.4.192")
+        #expect(X4ReaderCode.host(fromScanned: " http://crosspoint.local/\n") == "crosspoint.local")
+        #expect(X4ReaderCode.host(fromScanned: "http://10.0.0.7") == "10.0.0.7")
+        #expect(X4ReaderCode.host(fromScanned: "http://172.20.1.2/") == "172.20.1.2")
+    }
+
+    @Test("Anything that is not a local address is refused")
+    func refused() {
+        #expect(X4ReaderCode.host(fromScanned: "https://192.168.4.192/") == nil)
+        #expect(X4ReaderCode.host(fromScanned: "http://example.com/") == nil)
+        #expect(X4ReaderCode.host(fromScanned: "http://8.8.8.8/") == nil)
+        #expect(X4ReaderCode.host(fromScanned: "http://172.32.0.1/") == nil)
+        #expect(X4ReaderCode.host(fromScanned: "http://192.168.4.300/") == nil)
+        #expect(X4ReaderCode.host(fromScanned: "WIFI:T:WPA;S:Home;P:secret;;") == nil)
+        #expect(X4ReaderCode.host(fromScanned: "") == nil)
+    }
+}
