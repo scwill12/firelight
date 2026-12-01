@@ -103,10 +103,11 @@ public struct TranscriberClient: Sendable {
     ///     whole-book transcript that already exists is used as it is.
     ///   - progress: 0 to 1, as the server reports it.
     public func waitForTranscript(
-        itemID: String, sampled: Bool, pollEvery: Duration = .seconds(3),
+        itemID: String, sampled: Bool, pollEvery: Duration = .seconds(3), giveUpAfter: Duration = .seconds(4 * 3600),
         progress: @Sendable (Double) -> Void = { _ in }
     ) async throws -> RemoteTranscript {
         if let ready = try await transcript(itemID: itemID) { return ready }
+        let deadline = ContinuousClock.now.advanced(by: giveUpAfter)
         var job = try await queue(itemID: itemID, sampled: sampled)
         while true {
             switch job.state {
@@ -116,6 +117,8 @@ public struct TranscriberClient: Sendable {
             case .failed:
                 throw Failure.jobFailed(job.error ?? "")
             case .queued, .running, .unknown:
+                // A job that never leaves the queue must not hold the phone forever.
+                guard ContinuousClock.now < deadline else { throw Failure.jobFailed("timed out") }
                 progress(min(max(job.progress ?? 0, 0), 1))
                 try await Task.sleep(for: pollEvery)
                 try Task.checkCancellation()

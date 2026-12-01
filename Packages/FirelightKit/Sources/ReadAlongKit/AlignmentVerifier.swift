@@ -157,9 +157,11 @@ public enum AlignmentVerifier {
         // Speech runs at roughly 2 to 3 words a second; allow for 1 to 6.
         if let latest, timeMs >= latest.timeMs, timeMs - latest.timeMs <= 600_000 {
             let seconds = Int((timeMs - latest.timeMs) / 1000)
-            let lower = latest.wordIndex + seconds * 1 - 200
-            let upper = latest.wordIndex + seconds * 6 + 400
-            return max(lower, 0)..<min(max(upper, lower + 1), book.count)
+            let lower = min(max(latest.wordIndex + seconds - 200, 0), book.count)
+            let upper = min(max(latest.wordIndex + seconds * 6 + 400, lower), book.count)
+            // Empty when the last match was near the end of the text and the audio has run on past it;
+            // the caller then falls back to searching everything.
+            return lower..<upper
         }
         guard let position = estimate.position(atMs: timeMs), let index = book.index(at: position) else {
             return 0..<book.count

@@ -89,7 +89,9 @@ struct X4Sheet: View {
         } header: {
             Text(L("Sync"))
         } footer: {
-            Text(L("Firelight listens to short clips of the audiobook on this phone, finds the words in the ebook, and builds the page map from where they are. Nothing is recorded or sent anywhere. A book takes a few minutes."))
+            Text(environment.transcriber.isConfigured
+                 ? L("Your transcription server listens to the audiobook and sends back its words; Firelight sends it only the book's ID. If it cannot, this phone listens to short clips itself, and nothing is recorded or sent anywhere. Either way the page map is built here from where the words fall in the ebook.")
+                 : L("Firelight listens to short clips of the audiobook on this phone, finds the words in the ebook, and builds the page map from where they are. Nothing is recorded or sent anywhere. A book takes a few minutes."))
         }
     }
 

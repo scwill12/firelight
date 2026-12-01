@@ -45,7 +45,7 @@ public enum AlignmentRefiner {
         /// Held-back clips must land this close for a map to be called verified.
         public var verifiedWorstMs: UInt32 = 10_000
         public var verifiedMedianMs: UInt32 = 4_000
-        /// Fewest held-back clips a verdict of `verified` needs to rest on.
+        /// Fewest held-back clips (not fixes: each clip gives two) a verdict of `verified` needs to rest on.
         public var minimumHeldOut = 3
         /// Below this fraction of clips matched, the books are called different.
         public var minimumMatchedFraction = 0.25
@@ -100,15 +100,23 @@ public enum AlignmentRefiner {
             let consistent = increasingChain(source)
             guard consistent.count >= settings.minimumAnchors else { throw Failure.notEnoughMatches }
             let measured = consistent.map { AlignmentBuilder.Anchor(position: $0.position, timeMs: $0.timeMs) }
-            let anchors = merging(chapterAnchors: chapterAnchors, into: measured)
+            var anchors = merging(chapterAnchors: chapterAnchors, into: measured)
+            // Text before the first measurement is dropped by the builder, so without this
+            // the opening of the book (everything before the first clip that could be
+            // matched, such as credits read first) would be missing from the map.
+            if let leading = leadingAnchor(before: anchors, documents: documents, durationMs: durationMs) {
+                anchors.insert(leading, at: 0)
+            }
             let map = try AlignmentBuilder.estimated(
                 documents: documents, durationMs: durationMs, epubBytes: epubBytes, window: window, anchors: anchors
             )
             return (map, anchors)
         }
 
-        // The test map has not seen the held-back clips; the map that ships has.
-        // The error is therefore a ceiling: the shipped map knows strictly more.
+        // The test map has not seen the held-back clips; the map that ships has. So the
+        // error below describes a map that knew less than the one shipped. That makes it
+        // a conservative figure when every match is right; it is not a proven bound, since
+        // adding a clip can also change which matches are kept.
         let tested = try buildMap(from: building)
         let shipped = held.isEmpty ? tested : try buildMap(from: fixes)
         let map = tested.map
@@ -116,9 +124,11 @@ public enum AlignmentRefiner {
 
         // How far does the map put each held-back clip from where it really was?
         var errors: [UInt32] = []
+        var heldClipsTested = Set<Int>()
         for fix in held {
             guard let predicted = map.time(at: fix.position) else { continue }
             errors.append(predicted > fix.timeMs ? predicted - fix.timeMs : fix.timeMs - predicted)
+            heldClipsTested.insert(fix.clip)
         }
         errors.sort()
         let median = errors.isEmpty ? nil : errors[errors.count / 2]
@@ -130,7 +140,7 @@ public enum AlignmentRefiner {
         let verdict: AlignmentReport.Verdict
         if Double(clipsMatched) < settings.minimumMatchedFraction * Double(max(clipsTried, 1)) {
             verdict = .notTheSameBook
-        } else if errors.count >= settings.minimumHeldOut,
+        } else if heldClipsTested.count >= settings.minimumHeldOut,
                   let median, let worst,
                   median <= settings.verifiedMedianMs, worst <= settings.verifiedWorstMs {
             verdict = .verified
@@ -140,12 +150,63 @@ public enum AlignmentRefiner {
 
         let report = AlignmentReport(
             verdict: verdict, clipsTried: clipsTried, clipsMatched: clipsMatched,
-            anchorsUsed: anchors.count, heldOut: errors.count,
+            anchorsUsed: anchors.count, heldOut: heldClipsTested.count,
             medianErrorMs: median, worstErrorMs: worst, longestGapMs: longestGap
         )
         // Only a map the held-back clips agreed with stops calling itself an estimate.
         let flags: AlignmentMap.Flags = verdict == .verified ? [.checked] : [.estimated, .checked]
         return Result(map: shipped.map.with(flags: flags), report: report)
+    }
+
+    /// Total visible characters before `position`, counting every document in order.
+    private static func charsBefore(_ position: TextPosition, documents: [AlignmentBuilder.Document]) -> UInt64? {
+        var running: UInt64 = 0
+        for document in documents {
+            if document.spine == position.spine {
+                return running + UInt64(min(position.offset, document.text.count))
+            }
+            running += UInt64(document.text.count)
+        }
+        return nil
+    }
+
+    /// A point at the very start of the text, placed by running the first measured
+    /// speed backwards, so the book's opening is in the map. Nil when the first
+    /// measurement already is the start, or nothing sensible can be said.
+    static func leadingAnchor(
+        before anchors: [AlignmentBuilder.Anchor], documents: [AlignmentBuilder.Document], durationMs: UInt32
+    ) -> AlignmentBuilder.Anchor? {
+        guard let first = anchors.first,
+              let start = documents.first(where: { $0.text.count > 0 }),
+              let firstChars = charsBefore(first.position, documents: documents),
+              let startChars = charsBefore(TextPosition(spine: start.spine, offset: 0), documents: documents),
+              firstChars > startChars
+        else { return nil }
+        let startPosition = TextPosition(spine: start.spine, offset: 0)
+        guard startPosition < first.position else { return nil }
+
+        // Narration speed: from the first measurement to one at least two minutes later, so a
+        // fraction of a second of timing noise in either does not become a minute of error when
+        // the speed is run backwards over a long opening. Failing that, the furthest one there is.
+        var msPerChar: Double?
+        let baseline: UInt32 = 120_000
+        var candidates = anchors.dropFirst().filter { $0.timeMs > first.timeMs }
+        if let far = candidates.first(where: { $0.timeMs - first.timeMs >= baseline }) {
+            candidates = [far]
+        } else if let last = candidates.last {
+            candidates = [last]
+        } else {
+            candidates = []
+        }
+        if let other = candidates.first, let otherChars = charsBefore(other.position, documents: documents),
+           otherChars > firstChars {
+            msPerChar = Double(other.timeMs - first.timeMs) / Double(otherChars - firstChars)
+        }
+        let total = documents.reduce(UInt64(0)) { $0 + UInt64($1.text.count) }
+        let rate = msPerChar ?? (total > 0 ? Double(durationMs) / Double(total) : 0)
+        let before = Double(firstChars - startChars) * rate
+        let time = max(Double(first.timeMs) - before, 0)
+        return AlignmentBuilder.Anchor(position: startPosition, timeMs: UInt32(min(time, Double(first.timeMs))))
     }
 
     /// The largest set of fixes in which text and time both move forward.

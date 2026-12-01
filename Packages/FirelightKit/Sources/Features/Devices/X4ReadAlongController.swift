@@ -576,7 +576,12 @@ public final class X4ReadAlongController {
             var heardFromServer: RemoteTranscript?
             do {
                 heardFromServer = try await remoteTranscript(audio.id, { [weak self] fraction in
-                    self?.syncCheck = .waitingForServer(progress: fraction)
+                    // A late report must not overwrite a check that was stopped or has moved on.
+                    guard let self else { return }
+                    switch self.syncCheck {
+                    case .running(_, _, _, .onDevice), .waitingForServer: self.syncCheck = .waitingForServer(progress: fraction)
+                    default: break
+                    }
                 })
             } catch is CancellationError {
                 throw CancellationError()
@@ -634,17 +639,20 @@ public final class X4ReadAlongController {
                 }
             )
 
-            // A book the narrator did not read is reported, and the estimate stays.
-            if output.report.verdict != .notTheSameBook {
-                try FileManager.default.createDirectory(at: verifiedDirectory, withIntermediateDirectories: true)
-                let key = checkedKey(audio: audio, bytes: bytes, window: window)
-                try output.map.encoded().write(
-                    to: verifiedDirectory.appendingPathComponent(key + ".align"), options: .atomic
-                )
-                try JSONEncoder().encode(output.report).write(
-                    to: verifiedDirectory.appendingPathComponent(key + ".report.json"), options: .atomic
-                )
+            // The report is always kept. A map is kept only when it was built from matches: for a
+            // book the narrator did not read the estimate stays, and a checked map from an earlier
+            // run is removed so it cannot outlive the finding that the books differ.
+            try FileManager.default.createDirectory(at: verifiedDirectory, withIntermediateDirectories: true)
+            let key = checkedKey(audio: audio, bytes: bytes, window: window)
+            let mapFile = verifiedDirectory.appendingPathComponent(key + ".align")
+            if output.report.verdict == .notTheSameBook {
+                try? FileManager.default.removeItem(at: mapFile)
+            } else {
+                try output.map.encoded().write(to: mapFile, options: .atomic)
             }
+            try JSONEncoder().encode(output.report).write(
+                to: verifiedDirectory.appendingPathComponent(key + ".report.json"), options: .atomic
+            )
             syncReport = output.report
             syncCheck = .finished(output.report, source)
         } catch is CancellationError {

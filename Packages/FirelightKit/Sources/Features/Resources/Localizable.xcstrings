@@ -3597,13 +3597,13 @@
         }
       }
     },
-    "Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself." : {
+    "Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself. The token is sent with every request, so use an http address only on your own network." : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself."
+            "value" : "Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself. The token is sent with every request, so use an http address only on your own network."
           }
         }
       }
@@ -8960,6 +8960,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Your server's address from outside your home. Firelight has filled in the remote one it knows — if you're inviting someone who isn't on your network, a home address like 192.168.1.10 won't reach you."
+          }
+        }
+      }
+    },
+    "Your transcription server listens to the audiobook and sends back its words; Firelight sends it only the book's ID. If it cannot, this phone listens to short clips itself, and nothing is recorded or sent anywhere. Either way the page map is built here from where the words fall in the ebook." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your transcription server listens to the audiobook and sends back its words; Firelight sends it only the book's ID. If it cannot, this phone listens to short clips itself, and nothing is recorded or sent anywhere. Either way the page map is built here from where the words fall in the ebook."
           }
         }
       }

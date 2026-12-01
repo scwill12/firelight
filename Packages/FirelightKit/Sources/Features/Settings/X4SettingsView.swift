@@ -117,7 +117,7 @@ struct X4SettingsView: View {
         } header: {
             Text(L("Transcription server"))
         } footer: {
-            Text(L("Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself."))
+            Text(L("Optional. A server you run, such as the one in Firelight's tools folder, listens to the audiobook for you so the phone does not have to. If it is off or unreachable, the phone listens itself. The token is sent with every request, so use an http address only on your own network."))
         }
     }
 

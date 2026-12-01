@@ -136,7 +136,9 @@ public struct TranscriptMatcher: Sendable {
 
         // The agreeing pairs, kept in an order the text could really have.
         let chosen = pairs.filter { nearBest.contains(Self.bucket($0.book - $0.heard, width: bucketWidth)) }
-            .sorted { ($0.heard, $0.book) < ($1.heard, $1.book) }
+            // Book index descending within one transcript word, so a strictly increasing run can
+            // use at most one place per word without discarding a valid chain.
+            .sorted { $0.heard != $1.heard ? $0.heard < $1.heard : $0.book > $1.book }
         let chain = Self.longestIncreasing(chosen)
         guard let firstPair = chain.first, let lastPair = chain.last else { return nil }
 
@@ -163,7 +165,7 @@ public struct TranscriptMatcher: Sendable {
     }
 
     /// Longest run with both indices strictly increasing.
-    private static func longestIncreasing(_ pairs: [(heard: Int, book: Int)]) -> [(heard: Int, book: Int)] {
+    static func longestIncreasing(_ pairs: [(heard: Int, book: Int)]) -> [(heard: Int, book: Int)] {
         guard !pairs.isEmpty else { return [] }
         var tails: [Int] = []          // index into `pairs` of the best tail of each length
         var previous = [Int](repeating: -1, count: pairs.count)
@@ -174,8 +176,6 @@ public struct TranscriptMatcher: Sendable {
                 let middle = (low + high) / 2
                 if pairs[tails[middle]].book < pair.book { low = middle + 1 } else { high = middle }
             }
-            // Equal transcript index cannot extend itself: it is the same word.
-            if low > 0, pairs[tails[low - 1]].heard == pair.heard { continue }
             if low > 0 { previous[index] = tails[low - 1] }
             if low == tails.count { tails.append(index) } else { tails[low] = index }
         }

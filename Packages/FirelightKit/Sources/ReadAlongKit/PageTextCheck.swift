@@ -80,27 +80,30 @@ public struct PageTextCheck: Sendable {
     /// A page starts at a line, which may begin with a few characters of
     /// whitespace or an opening quote; sixty characters after it is a dozen words.
     private static let before: UInt32 = 12
-    private static let after: UInt32 = 60
+    /// The first word of a page must begin soon after the offset, the second a little later.
+    private static let afterFirst: UInt32 = 30
+    private static let afterSecond: UInt32 = 60
 
     public func check(_ page: DeviceMessage.PageText) -> Outcome {
         guard page.first != 0 || page.second != 0, let list = words[page.position.spine], !list.isEmpty else {
             return .unknown
         }
-        let low = page.position.offset > Self.before ? page.position.offset - Self.before : 0
-        let high = page.position.offset + Self.after
+        let offset = UInt64(page.position.offset)   // from the radio: never trust it not to be huge
+        let low = offset > UInt64(Self.before) ? offset - UInt64(Self.before) : 0
         // Binary search for the first word at or after `low`.
         var lower = 0
         var upper = list.count
         while lower < upper {
             let middle = (lower + upper) / 2
-            if list[middle].start < low { lower = middle + 1 } else { upper = middle }
+            if UInt64(list[middle].start) < low { lower = middle + 1 } else { upper = middle }
         }
         var index = lower
-        while index < list.count, list[index].start <= high {
-            let hash = list[index].hash
-            if (page.first != 0 && hash == page.first) || (page.second != 0 && hash == page.second) {
+        while index < list.count, UInt64(list[index].start) <= offset + UInt64(Self.afterSecond) {
+            let word = list[index]
+            if page.first != 0, word.hash == page.first, UInt64(word.start) <= offset + UInt64(Self.afterFirst) {
                 return .agrees
             }
+            if page.second != 0, word.hash == page.second { return .agrees }
             index += 1
         }
         return .disagrees

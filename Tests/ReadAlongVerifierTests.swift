@@ -572,3 +572,113 @@ struct PageTextCheckTests {
         #expect(tally.agreed == 3)
     }
 }
+
+// MARK: - Defects found in review, each reproduced first
+
+@Suite("Review findings")
+struct ReviewFindingsTests {
+    @Test func searchingAfterTheTextHasRunOutDoesNotCrash() throws {
+        let words = (0..<1_000).map { "w\($0)x" }
+        let text = words.joined(separator: " ")
+        let doc = AlignmentBuilder.Document(
+            spine: 0, text: .init(text: Array(text.unicodeScalars), idOffsets: [:], blockBoundaries: [0])
+        )
+        let book = BookWords(documents: [doc])
+        let estimate = try AlignmentBuilder.estimated(documents: [doc], durationMs: 1_000_000, epubBytes: 1)
+        // The last match was at the final word, and 300 s of audio the ebook does not have followed.
+        let range = AlignmentVerifier.searchRange(
+            around: 700_000, estimate: estimate, book: book, latest: (400_000, 990), wide: false
+        )
+        #expect(range.isEmpty)
+        #expect(range.upperBound <= book.count)
+    }
+
+    @Test func aGarbledOffsetFromTheRadioCannotCrashThePageCheck() {
+        let doc = AlignmentBuilder.Document(
+            spine: 0, text: .init(text: Array("hello brave new world".unicodeScalars), idOffsets: [:], blockBoundaries: [0])
+        )
+        let check = PageTextCheck(documents: [doc])
+        let hello = PageTextCheck.wordHash("hello".unicodeScalars)
+        for offset in [UInt32.max, UInt32.max - 10, UInt32.max - 59] {
+            let page = DeviceMessage.PageText(position: TextPosition(spine: 0, offset: offset), first: hello, second: hello)
+            #expect(check.check(page) == .disagrees)
+        }
+    }
+
+    @Test func aMatchThatBeginsLateDoesNotEraseTheOpeningOfTheBook() async throws {
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        // The first ten minutes are credits and an unrecognisable intro: nothing in them matches.
+        let late = LateStart(inner: fixture.transcriber(), silentUntilMs: 600_000)
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: fixture.chapterStarts)
+        let output = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            chapterStartsMs: fixture.chapterStarts,
+            clips: clips, transcriber: late, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        // Words spoken before the first match are still in the map, close to when they were spoken.
+        let probes = Array(stride(from: 0, to: 1_200, by: 97))
+        let early = probes.compactMap { fixture.error(of: output.map, at: $0) }
+        #expect(early.count == probes.count)
+        #expect(early.max()! < 5_000)
+    }
+
+    @Test func heldBackCountsClipsNotFixes() throws {
+        let fixture = Fixture()
+        let book = fixture.book
+        // Eight perfect clips, two fixes each, 100 s apart inside one chapter.
+        var fixes: [Fix] = []
+        for clip in 0..<8 {
+            let start = 40_000 + UInt32(clip) * 100_000
+            for extra: UInt32 in [0, 10_000] {
+                let time = start + extra
+                let index = fixture.wordTimes.firstIndex { $0 >= time }!
+                fixes.append(Fix(timeMs: fixture.wordTimes[index], wordIndex: index, position: book.positions[index], clip: clip))
+            }
+        }
+        let result = try AlignmentRefiner.refine(
+            fixes: fixes, clipsTried: 8, chapterAnchors: [], documents: fixture.documents,
+            durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(result.report.heldOut == 2)           // clips 3 and 7, not four fixes
+        #expect(result.report.verdict == .approximate) // two clips are too few to call it verified
+        #expect(!result.map.flags.contains(.estimated) == false)
+    }
+
+    @Test func theLongestChainSurvivesTwoPlacesForOneWord() {
+        // Transcript word 1 occurs at book 120 and book 105. Skipping one loses the chain 110, 120, 125.
+        let sorted = [(heard: 0, book: 110), (heard: 1, book: 120), (heard: 1, book: 105), (heard: 2, book: 125)]
+        let chain = TranscriptMatcher.longestIncreasing(sorted)
+        #expect(chain.map(\.book) == [110, 120, 125])
+        #expect(chain.map(\.heard) == [0, 1, 2])
+    }
+
+    @Test func aTranscriptServerThatNeverFinishesIsGivenUpOn() async throws {
+        let stub = StubForTimeout.client()
+        await #expect(throws: TranscriberClient.Failure.jobFailed("timed out")) {
+            _ = try await stub.waitForTranscript(
+                itemID: "abc", sampled: true, pollEvery: .milliseconds(5), giveUpAfter: .milliseconds(60)
+            )
+        }
+    }
+}
+
+private struct LateStart: ClipTranscriber {
+    let inner: FakeTranscriber
+    let silentUntilMs: UInt32
+    func words(startMs: UInt32, lengthMs: UInt32) async throws -> [TimedWord] {
+        startMs < silentUntilMs ? [] : try await inner.words(startMs: startMs, lengthMs: lengthMs)
+    }
+}
+
+private enum StubForTimeout {
+    static func client() -> TranscriberClient {
+        StubServerProtocol.handlers["timeout.test"] = { request in
+            if request.url?.path.hasPrefix("/transcripts") == true { return (404, "{}") }
+            return (200, #"{"state":"queued","progress":0}"#)
+        }
+        return try! TranscriberClient(address: "http://timeout.test:8787", token: "t", session: StubServerProtocol.session())
+    }
+}

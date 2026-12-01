@@ -93,7 +93,10 @@ public struct SpeechClipTranscriber: ClipTranscriber {
     // MARK: - Cutting
 
     private func cut(track: Track, from seconds: Double, length: Double) async throws -> URL {
-        let asset = AVURLAsset(url: track.url)
+        // Exact timing matters for a cut taken from the middle of a variable-bit-rate file, but
+        // establishing it means reading the whole file, which a streamed book must not do.
+        let options: [String: Any]? = track.url.isFileURL ? [AVURLAssetPreferPreciseDurationAndTimingKey: true] : nil
+        let asset = AVURLAsset(url: track.url, options: options)
         guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
             throw Failure.exportFailed
         }
@@ -126,6 +129,9 @@ public struct SpeechClipTranscriber: ClipTranscriber {
         let gate = Gate()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[TimedWord], Error>) in
+                // Cancelling the recognition task is not documented to call the handler, so
+                // cancellation resumes the continuation itself.
+                gate.setCancellationResume { continuation.resume(throwing: CancellationError()) }
                 let task = recogniser.recognitionTask(with: request) { result, error in
                     if let result, result.isFinal {
                         let words = result.bestTranscription.segments.map {
@@ -148,11 +154,24 @@ public struct SpeechClipTranscriber: ClipTranscriber {
     private final class Gate: @unchecked Sendable {
         private let lock = NSLock()
         private var finished = false
+        private var cancelled = false
         private var task: SFSpeechRecognitionTask?
+        private var cancellationResume: (() -> Void)?
 
         func setTask(_ task: SFSpeechRecognitionTask) {
-            lock.lock(); defer { lock.unlock() }
+            lock.lock()
             self.task = task
+            let alreadyCancelled = cancelled
+            lock.unlock()
+            if alreadyCancelled { task.cancel() }
+        }
+
+        func setCancellationResume(_ resume: @escaping () -> Void) {
+            lock.lock()
+            cancellationResume = resume
+            let alreadyCancelled = cancelled
+            lock.unlock()
+            if alreadyCancelled { finish(resume) }
         }
 
         func finish(_ resume: () -> Void) {
@@ -165,9 +184,12 @@ public struct SpeechClipTranscriber: ClipTranscriber {
 
         func cancel() {
             lock.lock()
+            cancelled = true
             let task = task
+            let resume = cancellationResume
             lock.unlock()
             task?.cancel()
+            if let resume { finish(resume) }
         }
     }
 }

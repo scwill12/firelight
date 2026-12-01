@@ -43,7 +43,10 @@ X4 sheet) replaces it with measurements:
    The report says how far the map put those clips from where they really were.
    Clips near a chapter edge are never held back, since what sits between two
    chapters is exactly what a neighbour cannot predict. The map that ships is
-   built from all clips, so the reported error is a ceiling.
+   built from all clips, so the reported error describes a map that knew a
+   little less. It is a conservative figure when the matches are right, not a
+   proven bound. Text before the first matched clip is placed by running the
+   first measured speed backwards, so the opening of the book is still mapped.
 5. If too little of the audio is found in the text the report says the books
    do not match (a different edition, an abridgement) and the estimate is kept.
 
