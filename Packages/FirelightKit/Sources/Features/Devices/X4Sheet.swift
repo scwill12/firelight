@@ -22,6 +22,7 @@ struct X4Sheet: View {
         NavigationStack {
             List {
                 readerSection
+                if edition.audio != nil, edition.ebook != nil { syncSection }
                 if edition.ebook != nil { sendSection }
                 if edition.audio != nil, edition.ebook != nil { readAlongSection }
             }
@@ -30,6 +31,7 @@ struct X4Sheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button(L("Done")) { dismiss() } }
             }
+            .onAppear { loadReport() }
         }
     }
 
@@ -48,6 +50,95 @@ struct X4Sheet: View {
                 }
             }
         }
+    }
+
+    // MARK: - Checking the sync
+
+    private var syncSection: some View {
+        Section {
+            switch x4.syncCheck {
+            case .running(let done, let total, let matched, _):
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    ProgressView(value: total > 0 ? Double(done) / Double(total) : nil) {
+                        Text(L("Listening to the audiobook…"))
+                    }
+                    if done > 0 {
+                        Text(L("\(matched) of \(done) clips found in the book"))
+                            .font(.footnote)
+                            .foregroundStyle(Palette.secondaryText)
+                    }
+                }
+                Button(L("Stop"), role: .cancel) { x4.cancelSyncCheck() }
+            case .waitingForServer(let progress):
+                ProgressView(value: progress) { Text(L("Your server is transcribing…")) }
+                Button(L("Stop"), role: .cancel) { x4.cancelSyncCheck() }
+            case .idle, .failed, .finished:
+                if let report = x4.syncReport { reportRows(report) }
+                Button {
+                    Task { await check() }
+                } label: {
+                    Label(
+                        x4.syncReport == nil ? L("Check the sync") : L("Check again"),
+                        systemImage: "waveform.badge.magnifyingglass"
+                    )
+                }
+                if case .failed(let message) = x4.syncCheck {
+                    Text(message).font(.footnote).foregroundStyle(Palette.destructive)
+                }
+            }
+        } header: {
+            Text(L("Sync"))
+        } footer: {
+            Text(L("Firelight listens to short clips of the audiobook on this phone, finds the words in the ebook, and builds the page map from where they are. Nothing is recorded or sent anywhere. A book takes a few minutes."))
+        }
+    }
+
+    @ViewBuilder
+    private func reportRows(_ report: AlignmentReport) -> some View {
+        switch report.verdict {
+        case .verified:
+            Label(L("Checked against the narration"), systemImage: "checkmark.seal.fill")
+                .foregroundStyle(Palette.accent)
+        case .approximate:
+            Label(L("Built from the narration, with some checks missed"), systemImage: "exclamationmark.triangle")
+        case .notTheSameBook:
+            Label(L("Doesn't match this ebook"), systemImage: "xmark.octagon")
+                .foregroundStyle(Palette.destructive)
+        }
+        if let median = report.medianErrorMs, let worst = report.worstErrorMs, report.verdict != .notTheSameBook {
+            let typical = Int((median + 500) / 1000)
+            let far = Int((worst + 500) / 1000)
+            Text(report.verdict == .verified
+                 ? L("Clips held back from the map landed within \(far) s of where it says, typically \(typical) s.")
+                 : L("The worst clip held back from the map was \(far) s out, typically \(typical) s."))
+                .font(.footnote)
+                .foregroundStyle(Palette.secondaryText)
+        }
+        if report.verdict == .notTheSameBook {
+            Text(L("Too little of the audio was found in the text. It may be a different edition, an abridged recording, or a book with little spoken text. Pages will follow an estimate."))
+                .font(.footnote)
+                .foregroundStyle(Palette.secondaryText)
+        } else {
+            Text(L("Send the book to the reader again to use the checked map."))
+                .font(.footnote)
+                .foregroundStyle(Palette.secondaryText)
+        }
+    }
+
+    private func check() async {
+        guard let ebook = edition.ebook, let audio = edition.audio else { return }
+        guard let file = try? await environment.ebookFile(for: ebook) else {
+            return
+        }
+        x4.checkSync(audio: audio, ebookFile: file, window: window)
+    }
+
+    private func loadReport() {
+        // Read only: opening the sheet must not start a download.
+        guard let ebook = edition.ebook, let audio = edition.audio,
+              let file = environment.cachedEbookFile(for: ebook)
+        else { return }
+        x4.loadSyncReport(audio: audio, ebookFile: file, window: window)
     }
 
     // MARK: - Sending

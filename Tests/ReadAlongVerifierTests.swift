@@ -1,0 +1,355 @@
+import Foundation
+import Testing
+@testable import ReadAlongKit
+
+/// A made-up book and a made-up narrator, so the whole listen-and-match loop
+/// can be tested with a known right answer.
+private struct Fixture {
+    /// Milliseconds per word in each chapter: a fast and a slow narrator.
+    let speeds: [UInt32]
+    let wordsPerChapter: Int
+    let introMs: UInt32 = 20_000
+    let interludeMs: UInt32 = 120_000   // music between chapters 2 and 3
+    let documents: [AlignmentBuilder.Document]
+    let words: [String]
+    let durationMs: UInt32
+    /// Book time at which each word is spoken.
+    let wordTimes: [UInt32]
+    let chapterStarts: [UInt32]
+
+    init(seed: UInt64 = 7, speeds: [UInt32] = [350, 450, 400], wordsPerChapter: Int = 4_000) {
+        self.speeds = speeds
+        self.wordsPerChapter = wordsPerChapter
+        var generator = LCG(seed: seed)
+        var words: [String] = []
+        for _ in 0..<(speeds.count * wordsPerChapter) { words.append(Fixture.word(&generator)) }
+        self.words = words
+
+        var documents: [AlignmentBuilder.Document] = []
+        for chapter in 0..<speeds.count {
+            var text = ""
+            for index in 0..<wordsPerChapter {
+                let word = words[chapter * wordsPerChapter + index]
+                // Sentences open with a capital, as printed ones do; the splitter relies on it.
+                text += index % 12 == 0 ? word.prefix(1).uppercased() + word.dropFirst() : word
+                text += index % 12 == 11 ? ". " : " "
+            }
+            documents.append(.init(
+                spine: UInt16(chapter),
+                text: VisibleTextScanner.Result(text: Array(text.unicodeScalars), idOffsets: [:], blockBoundaries: [0])
+            ))
+        }
+        self.documents = documents
+
+        var times: [UInt32] = []
+        var starts: [UInt32] = []
+        var clock = introMs
+        for (chapter, speed) in speeds.enumerated() {
+            if chapter == 2 { clock += interludeMs }
+            starts.append(clock)
+            for _ in 0..<wordsPerChapter {
+                times.append(clock)
+                clock += speed
+            }
+        }
+        wordTimes = times
+        chapterStarts = starts
+        durationMs = clock + 10_000
+    }
+
+    /// Pronounceable nonsense, long enough that two words almost never collide.
+    private static func word(_ generator: inout LCG) -> String {
+        let consonants = Array("bcdfghklmnprstvz")
+        let vowels = Array("aeiou")
+        var text = ""
+        for _ in 0..<(2 + Int(generator.next() % 3)) {
+            text.append(consonants[Int(generator.next() % UInt64(consonants.count))])
+            text.append(vowels[Int(generator.next() % UInt64(vowels.count))])
+        }
+        return text
+    }
+
+    var book: BookWords { BookWords(documents: documents) }
+
+    /// A narrator whose recogniser drops every ninth word and mishears every thirteenth.
+    func transcriber(
+        dropping: Int = 9, mishearing: Int = 13, words override: [String]? = nil
+    ) -> FakeTranscriber {
+        FakeTranscriber(words: override ?? words, times: wordTimes, dropping: dropping, mishearing: mishearing)
+    }
+
+    /// How far a map puts word `index` from when it is really spoken.
+    func error(of map: AlignmentMap, at index: Int) -> UInt32? {
+        let position = book.positions[index]
+        guard let predicted = map.time(at: position) else { return nil }
+        let truth = wordTimes[index]
+        return predicted > truth ? predicted - truth : truth - predicted
+    }
+}
+
+private struct LCG {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return state >> 33
+    }
+}
+
+private struct FakeTranscriber: ClipTranscriber {
+    let words: [String]
+    let times: [UInt32]
+    let dropping: Int
+    let mishearing: Int
+
+    func words(startMs: UInt32, lengthMs: UInt32) async throws -> [TimedWord] {
+        var heard: [TimedWord] = []
+        for (index, time) in times.enumerated() where time >= startMs && time < startMs + lengthMs {
+            if dropping > 0, index % dropping == 0 { continue }
+            let text = mishearing > 0 && index % mishearing == 0 ? "zzzz" : words[index]
+            heard.append(TimedWord(text: text, startMs: time - startMs))
+        }
+        return heard
+    }
+}
+
+@Suite("Listening to the audiobook")
+struct ReadAlongVerifierTests {
+    // MARK: Words
+
+    @Test func normalisingFoldsCaseAccentsAndApostrophes() {
+        #expect(BookWords.normalisedWords(in: "Don’t stop, Café-au-lait!") == ["dont", "stop", "cafe", "au", "lait"])
+        #expect(BookWords.normalisedWords(in: "  ...  ").isEmpty)
+        #expect(BookWords.normalisedWords(in: "1984 was") == ["1984", "was"])
+    }
+
+    @Test func wordsRememberWhereTheyStart() throws {
+        let document = AlignmentBuilder.Document(
+            spine: 3,
+            text: .init(text: Array("Hello, big world".unicodeScalars), idOffsets: [:], blockBoundaries: [0])
+        )
+        let book = BookWords(documents: [document])
+        #expect(book.count == 3)
+        #expect(book.positions == [TextPosition(spine: 3, offset: 0), .init(spine: 3, offset: 7), .init(spine: 3, offset: 11)])
+        #expect(book.index(at: TextPosition(spine: 3, offset: 8)) == 1)
+        #expect(book.index(at: TextPosition(spine: 0, offset: 0)) == 0)
+    }
+
+    // MARK: Matching
+
+    @Test func aClipIsFoundWhereItWasSaid() async throws {
+        let fixture = Fixture()
+        let matcher = TranscriptMatcher(book: fixture.book)
+        let start: UInt32 = 200_000
+        let heard = try await fixture.transcriber().words(startMs: start, lengthMs: 20_000)
+        let match = try #require(matcher.match(words: heard, clipStartMs: start, searchRange: 0..<fixture.book.count))
+
+        let truthIndex = fixture.wordTimes.firstIndex { $0 >= start && $0 < start + 20_000 }!
+        #expect(abs(match.first.wordIndex - truthIndex) <= 12)
+        // The word it names is spoken at the time it names.
+        #expect(abs(Int(fixture.wordTimes[match.first.wordIndex]) - Int(match.first.timeMs)) <= 1_000)
+        #expect(abs(Int(fixture.wordTimes[match.last.wordIndex]) - Int(match.last.timeMs)) <= 1_000)
+    }
+
+    @Test func aClipFromAnotherBookIsNotFound() async throws {
+        let fixture = Fixture()
+        let other = Fixture(seed: 99)
+        let matcher = TranscriptMatcher(book: fixture.book)
+        let heard = try await other.transcriber().words(startMs: 200_000, lengthMs: 20_000)
+        #expect(matcher.match(words: heard, clipStartMs: 200_000, searchRange: 0..<fixture.book.count) == nil)
+    }
+
+    @Test func silenceAndTooFewWordsAreNotFound() {
+        let matcher = TranscriptMatcher(book: Fixture().book)
+        #expect(matcher.match(words: [], clipStartMs: 0, searchRange: 0..<100) == nil)
+        let few = [TimedWord(text: "one", startMs: 0), TimedWord(text: "two", startMs: 400)]
+        #expect(matcher.match(words: few, clipStartMs: 0, searchRange: 0..<100) == nil)
+    }
+
+    @Test func aPassageThatAppearsTwiceIsRefusedNotGuessed() throws {
+        // The same thirty words in two places, as a refrain or a repeated paragraph can be.
+        var generator = LCG(seed: 3)
+        let refrain = (0..<30).map { _ in "w\(generator.next() % 5000)x" }
+        let filler1 = (0..<200).map { _ in "a\(generator.next() % 5000)b" }
+        let filler2 = (0..<200).map { _ in "c\(generator.next() % 5000)d" }
+        let text = (refrain + filler1 + refrain + filler2).joined(separator: " ")
+        let book = BookWords(documents: [.init(
+            spine: 0, text: .init(text: Array(text.unicodeScalars), idOffsets: [:], blockBoundaries: [0])
+        )])
+        let heard = refrain.enumerated().map { TimedWord(text: $1, startMs: UInt32($0) * 400) }
+        let matcher = TranscriptMatcher(book: book)
+        #expect(matcher.match(words: heard, clipStartMs: 0, searchRange: 0..<book.count) == nil)
+        // Told which of the two to look in, it is found.
+        #expect(matcher.match(words: heard, clipStartMs: 0, searchRange: 0..<100) != nil)
+    }
+
+    // MARK: Planning
+
+    @Test func theSamplingPlanCoversChapterEdgesAndNeverOverlaps() {
+        let clips = AlignmentVerifier.plan(durationMs: 1_000_000, chapterStartsMs: [0, 400_000, 700_000])
+        #expect(clips.first?.startMs == 0)
+        #expect(clips.contains { $0.startMs == 406_000 })     // just after a chapter starts
+        #expect(clips.contains { $0.startMs == 378_500 })     // just before it
+        #expect(clips.last!.startMs + clips.last!.lengthMs <= 1_000_000)
+        #expect(clips.last!.startMs >= 1_000_000 - 40_000)    // the end is covered
+        for pair in zip(clips, clips.dropFirst()) {
+            #expect(pair.1.startMs >= pair.0.startMs + pair.0.lengthMs)
+        }
+        let longestUnheard = zip(clips, clips.dropFirst()).map { $1.startMs - ($0.startMs + $0.lengthMs) }.max()!
+        #expect(longestUnheard <= 150_000)
+    }
+
+    @Test func aBookShorterThanOneClipHasNoPlan() {
+        #expect(AlignmentVerifier.plan(durationMs: 10_000, chapterStartsMs: []).isEmpty)
+    }
+
+    // MARK: Refining
+
+    @Test func aFixThatMatchedTheWrongPassageIsDropped() {
+        func fix(_ time: UInt32, _ word: Int, clip: Int) -> Fix {
+            Fix(timeMs: time, wordIndex: word, position: TextPosition(spine: 0, offset: UInt32(word * 6)), clip: clip)
+        }
+        let fixes = [
+            fix(10_000, 100, clip: 0), fix(60_000, 220, clip: 1),
+            fix(110_000, 9_000, clip: 2),      // matched a similar passage far away
+            fix(160_000, 460, clip: 3), fix(210_000, 580, clip: 4),
+        ]
+        let chain = AlignmentRefiner.increasingChain(fixes)
+        #expect(chain.map(\.wordIndex) == [100, 220, 460, 580])
+    }
+
+    @Test func aChapterAnchorThatDisagreesWithWhatWasHeardIsIgnored() {
+        func anchor(_ time: UInt32, _ offset: UInt32) -> AlignmentBuilder.Anchor {
+            .init(position: TextPosition(spine: 0, offset: offset), timeMs: time)
+        }
+        let measured = [anchor(10_000, 100), anchor(100_000, 1_000), anchor(200_000, 2_000)]
+        let chapters = [
+            anchor(150_000, 1_500),   // between two measurements, agrees: kept
+            anchor(160_000, 50),      // claims text from before the previous measurement: dropped
+            anchor(5_000, 10),        // before anything was measured: dropped
+        ]
+        let merged = AlignmentRefiner.merging(chapterAnchors: chapters, into: measured)
+        #expect(merged.map(\.timeMs) == [10_000, 100_000, 150_000, 200_000])
+    }
+
+    // MARK: The whole loop
+
+    @Test func listeningFixesAnEstimateThatIsMinutesOff() async throws {
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        // The point of the test: the estimate alone is badly wrong in places.
+        let probes = stride(from: 100, to: fixture.words.count - 100, by: 613).map { $0 }
+        let estimateWorst = probes.compactMap { fixture.error(of: estimate, at: $0) }.max()!
+        #expect(estimateWorst > 60_000)
+
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: fixture.chapterStarts)
+        let output = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            chapterStartsMs: fixture.chapterStarts,
+            clips: clips, transcriber: fixture.transcriber(),
+            durationMs: fixture.durationMs, epubBytes: 1
+        )
+
+        #expect(output.report.verdict == .verified)
+        #expect(output.report.heldOut >= 3)
+        #expect(output.report.clipsMatched * 10 >= clips.count * 7)
+        // Judged on words nobody listened for, against the real times.
+        let refinedErrors = probes.compactMap { probe -> UInt32? in
+            // Before the first and after the last measurement the map has nothing to go on.
+            guard fixture.wordTimes[probe] > 30_000, fixture.wordTimes[probe] < fixture.durationMs - 30_000 else { return nil }
+            return fixture.error(of: output.map, at: probe)
+        }
+        #expect(!refinedErrors.isEmpty)
+        #expect(refinedErrors.max()! < 6_000)
+        #expect(output.report.worstErrorMs! <= 10_000)
+    }
+
+    @Test func aBookTheNarratorDidNotReadIsReportedNotAligned() async throws {
+        let fixture = Fixture()
+        let other = Fixture(seed: 1234)
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: [])
+        let output = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            clips: clips, transcriber: other.transcriber(),
+            durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(output.report.verdict == .notTheSameBook)
+        #expect(output.map == estimate)
+    }
+
+    @Test func aRecogniserThatFailsOnSomeClipsStillGivesAMap() async throws {
+        struct Flaky: ClipTranscriber {
+            let inner: FakeTranscriber
+            func words(startMs: UInt32, lengthMs: UInt32) async throws -> [TimedWord] {
+                if (startMs / 150_000) % 3 == 1 { throw CocoaError(.fileReadUnknown) }
+                return try await inner.words(startMs: startMs, lengthMs: lengthMs)
+            }
+        }
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: [])
+        let output = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            clips: clips, transcriber: Flaky(inner: fixture.transcriber()),
+            durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(output.report.verdict != .notTheSameBook)
+        #expect(output.report.anchorsUsed > 3)
+    }
+
+    @Test func cancellationStopsTheRun() async throws {
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: [])
+        let transcriber = fixture.transcriber()
+        let task = Task {
+            try await AlignmentVerifier.run(
+                documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+                clips: clips, transcriber: transcriber, durationMs: fixture.durationMs, epubBytes: 1
+            )
+        }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+}
+
+@Suite("A transcript that already exists")
+struct TranscriptSlicerTests {
+    @Test func slicingReturnsClipRelativeTimes() async throws {
+        let slicer = TranscriptSlicer(RemoteTranscript(words: [
+            TimedWord(text: "a", startMs: 500), TimedWord(text: "b", startMs: 10_000),
+            TimedWord(text: "c", startMs: 10_400), TimedWord(text: "d", startMs: 30_000),
+        ]))
+        let heard = try await slicer.words(startMs: 10_000, lengthMs: 20_000)
+        #expect(heard == [TimedWord(text: "b", startMs: 0), TimedWord(text: "c", startMs: 400)])
+        #expect(try await slicer.words(startMs: 40_000, lengthMs: 5_000).isEmpty)
+    }
+
+    @Test func aWholeTranscriptRunsTheSameLoopAsClips() async throws {
+        let fixture = Fixture()
+        let remote = RemoteTranscript(words: zip(fixture.words, fixture.wordTimes).enumerated().compactMap { index, pair in
+            index % 9 == 0 ? nil : TimedWord(text: pair.0, startMs: pair.1)
+        })
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let output = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            chapterStartsMs: fixture.chapterStarts,
+            clips: TranscriptSlicer.plan(durationMs: fixture.durationMs, chapterStartsMs: fixture.chapterStarts),
+            transcriber: TranscriptSlicer(remote), durationMs: fixture.durationMs, epubBytes: 1
+        )
+        #expect(output.report.verdict == .verified)
+        #expect(output.map.flags.contains(.checked))
+        #expect(!output.map.flags.contains(.estimated))
+    }
+}

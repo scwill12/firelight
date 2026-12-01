@@ -184,8 +184,36 @@ public final class AppEnvironment {
                 guard let self else { throw CancellationError() }
                 return try await ebookFile(for: item)
             },
-            window: { [weak self] in self?.followAlong.edition?.audioWindow ?? (0, 1) }
+            window: { [weak self] in self?.followAlong.edition?.audioWindow ?? (0, 1) },
+            audioTracks: { [weak self] itemID in await self?.audioForSyncCheck(itemID: itemID) ?? [] }
         )
+    }
+
+    /// The audio files of a book for listening to, in play order: files on the
+    /// phone if it has them, otherwise the server's own, with the token the
+    /// player uses. A server that needs custom headers is only reachable once
+    /// the book is downloaded, as `AVPlayer` cannot send them either.
+    private func audioForSyncCheck(itemID: String) async -> [SpeechClipTranscriber.Track] {
+        let onDevice = deviceLibrary.audioTracks(forItemID: itemID)
+        if !onDevice.isEmpty {
+            return onDevice.map { .init(url: $0.url, offset: $0.offset, duration: $0.duration) }
+        }
+        let demo = DemoMode.localTracks(forItemID: itemID)
+        if !demo.isEmpty { return demo.map { .init(url: $0.url, offset: $0.offset, duration: $0.duration) } }
+        let downloaded = await downloads.localTracks(forItemID: itemID, episodeID: nil)
+        if !downloaded.isEmpty { return downloaded.map { .init(url: $0.url, offset: $0.offset, duration: $0.duration) } }
+
+        guard let server = session.activeServer, let baseURL = session.baseURL(for: server.id),
+              let client = session.client(),
+              let tracks = try? await client.item(id: itemID, expanded: true).media?.tracks
+        else { return [] }
+        let token = await session.factory.authStore(for: server.id).accessToken()
+        return tracks.compactMap { track in
+            guard let path = track.contentUrl, let duration = track.duration,
+                  let url = ABSEndpoint.mediaURL(baseURL: baseURL, contentPath: path, accessToken: token)
+            else { return nil }
+            return .init(url: url, offset: track.startOffset ?? 0, duration: duration)
+        }
     }
 
     /// Covers live outside the API client, so they have to be told when the
@@ -364,6 +392,16 @@ public final class AppEnvironment {
             return destination
         }
         return try await client.downloadEbook(itemID: item.id, to: destination)
+    }
+
+    /// The ebook if it is already on this phone, without fetching it.
+    public func cachedEbookFile(for item: LibraryItemSummary) -> URL? {
+        if let local = deviceLibrary.ebookURL(itemID: item.id) { return local }
+        guard let format = item.ebookFormat.flatMap(EbookFormatDetector.format(forFileExtension:)),
+              let destination = try? ReaderController.cacheURL(itemID: item.id, format: format),
+              FileManager.default.fileExists(atPath: destination.path(percentEncoded: false))
+        else { return nil }
+        return destination
     }
 
     /// Removes a book and its files from this device.

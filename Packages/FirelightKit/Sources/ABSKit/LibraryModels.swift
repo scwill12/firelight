@@ -66,6 +66,21 @@ public struct ABSBookMedia: Sendable, Hashable, Codable {
     public let ebookFormat: String?
     /// Audiobook chapters. Only the expanded item carries them.
     public let chapters: [ABSChapter]?
+    /// The audio files in play order, each with where it starts in the book.
+    /// Only the expanded item carries them (`Book.toOldJSONExpanded` → `getTracklist`).
+    public var tracks: [ABSMediaTrack]? = nil
+}
+
+/// One audio file of a book, as `Book.getTracklist` writes it.
+public struct ABSMediaTrack: Sendable, Hashable, Codable {
+    public let ino: String?
+    public let index: Int?
+    /// Seconds into the book at which this file begins.
+    public let startOffset: Double?
+    /// Seconds.
+    public let duration: Double?
+    /// Relative: `/api/items/{id}/file/{ino}`, with no token on it.
+    public let contentUrl: String?
 }
 
 /// A library item.

@@ -28,6 +28,9 @@ public struct AlignmentMap: Sendable, Equatable {
         /// Sentence times were estimated from text length, not measured from
         /// a synchronised text. The device may say so.
         public static let estimated = Flags(rawValue: 1 << 0)
+        /// Built from, and tested against, what the narrator actually said.
+        /// The reader ignores this bit; it is for the phone and the person.
+        public static let checked = Flags(rawValue: 1 << 1)
     }
 
     public enum Failure: Error, Equatable {
@@ -68,6 +71,11 @@ public struct AlignmentMap: Sendable, Equatable {
     }
 
     public var isEmpty: Bool { entries.isEmpty }
+
+    /// The same map with different flags. Entries are already known to be in order.
+    public func with(flags newFlags: Flags) -> AlignmentMap {
+        (try? AlignmentMap(flags: newFlags, durationMs: durationMs, epubBytes: epubBytes, entries: entries)) ?? self
+    }
 
     // MARK: - Lookup
 

@@ -37,6 +37,26 @@ public final class X4ReadAlongController {
     /// How many audiobook chapters were matched to the ebook's table of contents in the last map, and how many there were.
     public private(set) var chapterMatches: (matched: Int, total: Int)?
 
+    /// Where the words that checked the sync came from.
+    public enum SyncSource: String, Sendable, Equatable {
+        case onDevice
+        case server
+    }
+
+    /// Listening to the audiobook to make the map exact, and testing it.
+    public enum SyncCheck: Equatable, Sendable {
+        case idle
+        case running(done: Int, total: Int, matched: Int, source: SyncSource)
+        /// A server is still transcribing; `progress` is its own, 0 to 1.
+        case waitingForServer(progress: Double)
+        case finished(AlignmentReport, SyncSource)
+        case failed(String)
+    }
+
+    public private(set) var syncCheck: SyncCheck = .idle
+    /// The saved result for the book on the sheet, or nil if it has never been checked.
+    public private(set) var syncReport: AlignmentReport?
+
     /// An audiobook and the ebook of the same title: what read-along needs.
     public struct Book: Sendable, Equatable {
         public let audio: LibraryItemSummary
@@ -94,6 +114,13 @@ public final class X4ReadAlongController {
     @ObservationIgnored private var activeSender: FileSender?
     @ObservationIgnored private var lastFileActivity: TimeInterval = 0
     @ObservationIgnored private var jumpWatch: Task<Void, Never>?
+    @ObservationIgnored private var checkTask: Task<Void, Never>?
+    @ObservationIgnored private let verifiedDirectory: URL
+    @ObservationIgnored private var audioTracks: @MainActor (String) async -> [SpeechClipTranscriber.Track] = { _ in [] }
+    /// Asks a transcription server for the words of a book. Nil when none is set up or it has nothing yet.
+    @ObservationIgnored private var remoteTranscript: @MainActor (
+        _ itemID: String, _ progress: @escaping @MainActor (Double) -> Void
+    ) async throws -> RemoteTranscript? = { _, _ in nil }
 
     private static let hostKey = "firelight.x4.host"
     private static let offerKey = "firelight.x4.offerConnection"
@@ -104,7 +131,8 @@ public final class X4ReadAlongController {
         chapters: @escaping @MainActor (String) async -> [ABSChapter] = { _ in [] },
         radio: X4Radio = X4Radio(),
         defaults: UserDefaults = .standard,
-        mapDirectory: URL? = nil
+        mapDirectory: URL? = nil,
+        verifiedDirectory: URL? = nil
     ) {
         self.player = player
         self.chapters = chapters
@@ -113,6 +141,11 @@ public final class X4ReadAlongController {
         self.mapDirectory = mapDirectory
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("ReadAlong", isDirectory: true)
+        // A checked map took minutes of listening to make, so it lives where the
+        // system will not clear it to free space, unlike the quick estimates.
+        self.verifiedDirectory = verifiedDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("Firelight/ReadAlong", isDirectory: true)
         radio.onLink = { [weak self] link in
             guard let self else { return }
             if link == .ready {
@@ -137,11 +170,17 @@ public final class X4ReadAlongController {
     public func configure(
         edition: @escaping @MainActor (String) async -> Book?,
         ebookFile: @escaping @MainActor (LibraryItemSummary) async throws -> URL,
-        window: @escaping @MainActor () -> (start: Double, end: Double)
+        window: @escaping @MainActor () -> (start: Double, end: Double),
+        audioTracks: @escaping @MainActor (String) async -> [SpeechClipTranscriber.Track] = { _ in [] },
+        remoteTranscript: @escaping @MainActor (
+            _ itemID: String, _ progress: @escaping @MainActor (Double) -> Void
+        ) async throws -> RemoteTranscript? = { _, _ in nil }
     ) {
         self.edition = edition
         self.ebookFile = ebookFile
         self.window = window
+        self.audioTracks = audioTracks
+        self.remoteTranscript = remoteTranscript
     }
 
     // MARK: - From the player
@@ -424,15 +463,48 @@ public final class X4ReadAlongController {
 
     // MARK: - The map
 
-    /// The map for an audiobook and the ebook beside it, made once and kept.
+    /// The map for an audiobook and the ebook beside it: the one checked against
+    /// the narration if there is one, otherwise a quick estimate. Either is made
+    /// once and kept.
     func alignmentMap(
         epubFile: URL, audio: LibraryItemSummary, window: (start: Double, end: Double)
     ) async throws -> AlignmentMap {
-        let bytes = (try? epubFile.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt32.init(clamping:)) ?? 0
+        let bytes = Self.byteCount(epubFile)
+        if let checked = checkedMap(audio: audio, bytes: bytes, window: window) { return checked }
+        return try await estimatedMap(epubFile: epubFile, audio: audio, bytes: bytes, window: window).map
+    }
+
+    private static func byteCount(_ file: URL) -> UInt32 {
+        (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt32.init(clamping:)) ?? 0
+    }
+
+    private func checkedKey(audio: LibraryItemSummary, bytes: UInt32, window: (start: Double, end: Double)) -> String {
+        "v3-checked-\(audio.id)-\(bytes)-\(Int(window.start * 1000))-\(Int(window.end * 1000))"
+    }
+
+    private func checkedMap(audio: LibraryItemSummary, bytes: UInt32, window: (start: Double, end: Double)) -> AlignmentMap? {
+        let file = verifiedDirectory.appendingPathComponent(checkedKey(audio: audio, bytes: bytes, window: window) + ".align")
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return try? AlignmentMap(decoding: data)
+    }
+
+    private func reportFile(audio: LibraryItemSummary, bytes: UInt32, window: (start: Double, end: Double)) -> URL {
+        verifiedDirectory.appendingPathComponent(checkedKey(audio: audio, bytes: bytes, window: window) + ".report.json")
+    }
+
+    private struct Estimate {
+        var map: AlignmentMap
+        var book: EPUBSpineText.Book
+        var anchors: [AlignmentBuilder.Anchor]
+        var chapterStartsMs: [UInt32]
+    }
+
+    private func estimatedMap(
+        epubFile: URL, audio: LibraryItemSummary, bytes: UInt32, window: (start: Double, end: Double)
+    ) async throws -> Estimate {
         // "v2": maps made before chapter anchors existed are not reused.
         let key = "v2-\(audio.id)-\(bytes)-\(Int(window.start * 1000))-\(Int(window.end * 1000))"
         let cached = mapDirectory.appendingPathComponent("\(key).align")
-        if let data = try? Data(contentsOf: cached), let map = try? AlignmentMap(decoding: data) { return map }
 
         let book = try await EPUBSpineText.book(fileURL: epubFile)
         let audioChapters = await chapters(audio.id).sorted { $0.start < $1.start }.map {
@@ -440,6 +512,10 @@ public final class X4ReadAlongController {
         }
         let anchors = ChapterAnchors.anchors(audio: audioChapters, contents: book.contents)
         chapterMatches = (anchors.count, audioChapters.count)
+        let starts = audioChapters.map(\.startMs)
+        if let data = try? Data(contentsOf: cached), let map = try? AlignmentMap(decoding: data) {
+            return Estimate(map: map, book: book, anchors: anchors, chapterStartsMs: starts)
+        }
         let map = try AlignmentBuilder.estimated(
             documents: book.documents,
             durationMs: UInt32(clamping: Int(audio.duration * 1000)),
@@ -449,7 +525,125 @@ public final class X4ReadAlongController {
         )
         try? FileManager.default.createDirectory(at: mapDirectory, withIntermediateDirectories: true)
         try? map.encoded().write(to: cached, options: .atomic)
-        return map
+        return Estimate(map: map, book: book, anchors: anchors, chapterStartsMs: starts)
+    }
+
+    // MARK: - Checking the sync
+
+    /// Reads the saved result for a book, if it has one, so the sheet can show it.
+    public func loadSyncReport(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) {
+        let file = reportFile(audio: audio, bytes: Self.byteCount(ebookFile), window: window)
+        syncReport = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(AlignmentReport.self, from: $0) }
+    }
+
+    /// Listens to the audiobook, finds what it says in the ebook, and makes the
+    /// map from that. Takes minutes; runs until it finishes or is cancelled.
+    public func checkSync(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) {
+        guard checkTask == nil else { return }
+        syncCheck = .running(done: 0, total: 0, matched: 0, source: .onDevice)
+        checkTask = Task { [weak self] in
+            await self?.runSyncCheck(audio: audio, ebookFile: ebookFile, window: window)
+            self?.checkTask = nil
+        }
+    }
+
+    public func cancelSyncCheck() {
+        checkTask?.cancel()
+    }
+
+    public func resetSyncCheck() {
+        if checkTask == nil { syncCheck = .idle }
+    }
+
+    private func runSyncCheck(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) async {
+        do {
+            let bytes = Self.byteCount(ebookFile)
+            let estimate = try await estimatedMap(epubFile: ebookFile, audio: audio, bytes: bytes, window: window)
+            let durationMs = UInt32(clamping: Int(audio.duration * 1000))
+
+            // A server that has already listened is both quicker and better; the phone is the fallback.
+            var source = SyncSource.onDevice
+            var transcriber: (any ClipTranscriber)?
+            var clips = AlignmentVerifier.plan(durationMs: durationMs, chapterStartsMs: estimate.chapterStartsMs)
+            var heardFromServer: RemoteTranscript?
+            do {
+                heardFromServer = try await remoteTranscript(audio.id, { [weak self] fraction in
+                    self?.syncCheck = .waitingForServer(progress: fraction)
+                })
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // An unreachable or failing server is not the end of the check: the phone can listen itself.
+                heardFromServer = nil
+            }
+            if let remote = heardFromServer {
+                source = .server
+                transcriber = TranscriptSlicer(remote)
+                clips = remote.windows
+                    ?? TranscriptSlicer.plan(durationMs: durationMs, chapterStartsMs: estimate.chapterStartsMs)
+            }
+            if transcriber == nil {
+                guard await SpeechClipTranscriber.requestAuthorisation() else {
+                    syncCheck = .failed(L("Allow speech recognition in Settings to check the sync on this phone."))
+                    return
+                }
+                guard SpeechClipTranscriber.canRecogniseOnDevice() else {
+                    syncCheck = .failed(L("This phone cannot recognise speech in your language without a network."))
+                    return
+                }
+                let tracks = await audioTracks(audio.id)
+                guard !tracks.isEmpty else {
+                    syncCheck = .failed(L("Download the audiobook first, or connect to your server, so its audio can be checked."))
+                    return
+                }
+                transcriber = SpeechClipTranscriber(tracks: tracks)
+            }
+            guard let transcriber, !clips.isEmpty else {
+                syncCheck = .failed(L("This audiobook is too short to check."))
+                return
+            }
+
+            let captured = source
+            syncCheck = .running(done: 0, total: clips.count, matched: 0, source: source)
+            let output = try await AlignmentVerifier.run(
+                documents: estimate.book.documents,
+                estimate: estimate.map,
+                chapterAnchors: estimate.anchors,
+                chapterStartsMs: estimate.chapterStartsMs,
+                clips: clips,
+                transcriber: transcriber,
+                durationMs: durationMs,
+                epubBytes: bytes,
+                window: window,
+                progress: { progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, case .running = self.syncCheck else { return }
+                        self.syncCheck = .running(
+                            done: progress.clipsDone, total: progress.clipsTotal,
+                            matched: progress.clipsMatched, source: captured
+                        )
+                    }
+                }
+            )
+
+            // A book the narrator did not read is reported, and the estimate stays.
+            if output.report.verdict != .notTheSameBook {
+                try FileManager.default.createDirectory(at: verifiedDirectory, withIntermediateDirectories: true)
+                let key = checkedKey(audio: audio, bytes: bytes, window: window)
+                try output.map.encoded().write(
+                    to: verifiedDirectory.appendingPathComponent(key + ".align"), options: .atomic
+                )
+                try JSONEncoder().encode(output.report).write(
+                    to: verifiedDirectory.appendingPathComponent(key + ".report.json"), options: .atomic
+                )
+            }
+            syncReport = output.report
+            syncCheck = .finished(output.report, source)
+        } catch is CancellationError {
+            syncCheck = .idle
+        } catch {
+            syncCheck = .failed(L("The sync check could not finish."))
+        }
     }
 
     // MARK: - Reading along

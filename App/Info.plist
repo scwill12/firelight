@@ -65,6 +65,8 @@
 	<string>Firelight connects to the Audiobookshelf server on your network so you can listen and read without going through the internet, and sends books to an X4 Pro reader on your Wi-Fi when you ask it to.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Firelight uses the camera only to scan the code on your X4 Pro reader's File Transfer screen. Nothing is recorded or saved.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Firelight listens to short clips of an audiobook on this phone to find where they are in the ebook, so an X4 Pro reader can turn its pages in time with the narration. Recognition runs on the phone, and nothing is recorded or sent anywhere.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Firelight uses Bluetooth to keep an X4 Pro e-ink reader in step with the audiobook you are playing. It talks only to the reader you pick.</string>
 	<key>NSSupportsLiveActivities</key>
