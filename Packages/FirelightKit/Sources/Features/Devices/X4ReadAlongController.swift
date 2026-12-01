@@ -42,6 +42,8 @@ public final class X4ReadAlongController {
     @ObservationIgnored private var observer = PlayerObserver()
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var audioID: String?
+    @ObservationIgnored private var activeSender: FileSender?
+    @ObservationIgnored private var lastFileActivity: TimeInterval = 0
 
     private static let hostKey = "firelight.x4.host"
 
@@ -58,7 +60,15 @@ public final class X4ReadAlongController {
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("ReadAlong", isDirectory: true)
         radio.onLink = { [weak self] link in self?.feed(.link(link)) }
-        radio.onMessage = { [weak self] message in self?.feed(.device(message)) }
+        radio.onMessage = { [weak self] message in
+            guard let self else { return }
+            if case .fileAck(let ack) = message {
+                activeSender?.handle(ack)
+                lastFileActivity = ProcessInfo.processInfo.systemUptime
+            } else {
+                feed(.device(message))
+            }
+        }
     }
 
     // MARK: - Address of the reader
@@ -121,6 +131,111 @@ public final class X4ReadAlongController {
     }
 
     public func resetTransfer() { transfer = .idle }
+
+    // MARK: - Sending over Bluetooth
+
+    /// The same book and map as `send`, over the Bluetooth link instead of Wi-Fi.
+    /// The reader must be on File Transfer, Receive via Bluetooth.
+    public func sendOverBluetooth(
+        ebookFile: URL, title: String, audio: LibraryItemSummary?, window: (start: Double, end: Double)
+    ) async {
+        transfer = .preparing
+        do {
+            guard radio.saved != nil else { throw BluetoothFailure.notPaired }
+            let bookName = X4Uploader.fileName(for: title, extension: "epub")
+            var items: [(FileSender.Kind, String, Data)] = [(.book, bookName, try Data(contentsOf: ebookFile))]
+            var estimated = false
+            if let audio {
+                let map = try await alignmentMap(epubFile: ebookFile, audio: audio, window: window)
+                estimated = map.flags.contains(.estimated)
+                let stem = (bookName as NSString).deletingPathExtension
+                items.append((.map, "\(stem).\(X4Uploader.mapExtension)", map.encoded()))
+            }
+
+            try await connectForFiles()
+            let total = Double(items.reduce(0) { $0 + $1.2.count })
+            var done = 0.0
+            for (index, item) in items.enumerated() {
+                let id = UInt8(truncatingIfNeeded: index + 1)
+                try await transmit(
+                    FileSender(kind: item.0, name: item.1, data: item.2, id: id, maxWrite: radio.maximumWriteLength)
+                ) { [weak self] fraction in
+                    self?.transfer = .uploading((done + fraction * Double(item.2.count)) / total)
+                }
+                done += Double(item.2.count)
+            }
+            transfer = .done(mapIncluded: items.count > 1, estimated: estimated)
+        } catch let failure as BluetoothFailure {
+            transfer = .failed(failure.message)
+        } catch is CancellationError {
+            transfer = .idle
+        } catch {
+            transfer = .failed(L("Couldn't prepare the book for the reader."))
+        }
+        activeSender = nil
+        if !isReadingAlong { radio.disconnect() }
+    }
+
+    private enum BluetoothFailure: Error {
+        case notPaired, notFound, refused, interrupted, stalled
+
+        var message: String {
+            switch self {
+            case .notPaired: L("Pair the reader first, in Settings.")
+            case .notFound: L("Can't find the reader. On it, open File Transfer, then Receive via Bluetooth.")
+            case .refused: L("The reader didn't accept the file.")
+            case .interrupted: L("The Bluetooth link dropped. Try again.")
+            case .stalled: L("The reader stopped answering. Try again.")
+            }
+        }
+    }
+
+    private func connectForFiles() async throws {
+        radio.connect()
+        let deadline = ProcessInfo.processInfo.systemUptime + 25
+        while radio.state != .connected || !radio.canSendFiles {
+            if ProcessInfo.processInfo.systemUptime > deadline { throw BluetoothFailure.notFound }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    /// Writes frames as the link allows and waits out the reader's answers.
+    private func transmit(_ start: FileSender, progress: (Double) -> Void) async throws {
+        activeSender = start
+        lastFileActivity = ProcessInfo.processInfo.systemUptime
+        var retries = 0
+        while true {
+            try Task.checkCancellation()
+            guard radio.state == .connected else { throw BluetoothFailure.interrupted }
+            guard let sender = activeSender else { throw BluetoothFailure.interrupted }
+
+            switch sender.phase {
+            case .done:
+                progress(1)
+                return
+            case .failed:
+                throw BluetoothFailure.refused
+            default:
+                break
+            }
+
+            // Nothing suspends in this loop, so an acknowledgement cannot arrive halfway through.
+            while radio.canWriteFile, let frame = activeSender?.nextFrame() {
+                if !radio.writeFile(frame) { activeSender?.retransmit(); break }
+            }
+
+            progress(activeSender?.progress ?? 0)
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastFileActivity > 4 {
+                retries += 1
+                if retries > 5 { throw BluetoothFailure.stalled }
+                activeSender?.retransmit()
+                lastFileActivity = now
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
 
     private static func describe(_ failure: X4Uploader.Failure) -> String {
         switch failure {

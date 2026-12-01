@@ -1456,6 +1456,17 @@
         }
       }
     },
+    "Can't find the reader. On it, open File Transfer, then Receive via Bluetooth." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Can't find the reader. On it, open File Transfer, then Receive via Bluetooth."
+          }
+        }
+      }
+    },
     "Can't open %@ yet" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3245,6 +3256,17 @@
         }
       }
     },
+    "Pair the reader first, in Settings." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pair the reader first, in Settings."
+          }
+        }
+      }
+    },
     "Paired" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3366,6 +3388,28 @@
         }
       }
     },
+    "Send over Bluetooth" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send over Bluetooth"
+          }
+        }
+      }
+    },
+    "Send over Wi-Fi" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send over Wi-Fi"
+          }
+        }
+      }
+    },
     "Send to the reader" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3476,6 +3520,17 @@
         }
       }
     },
+    "The Bluetooth link dropped. Try again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Bluetooth link dropped. Try again."
+          }
+        }
+      }
+    },
     "The book open on the reader isn't this one." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3494,6 +3549,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The ebook, to an X4 Pro"
+          }
+        }
+      }
+    },
+    "The reader didn't accept the file." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The reader didn't accept the file."
           }
         }
       }
@@ -3520,6 +3586,17 @@
         }
       }
     },
+    "The reader stopped answering. Try again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The reader stopped answering. Try again."
+          }
+        }
+      }
+    },
     "Turn Bluetooth on to find the reader." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3538,6 +3615,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Wi-Fi"
+          }
+        }
+      }
+    },
+    "Wi-Fi: on the reader, open File Transfer and join the same network as this phone, then scan its code in Settings. Bluetooth: on the reader, open File Transfer, then Receive via Bluetooth. Wi-Fi is much faster." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wi-Fi: on the reader, open File Transfer and join the same network as this phone, then scan its code in Settings. Bluetooth: on the reader, open File Transfer, then Receive via Bluetooth. Wi-Fi is much faster."
           }
         }
       }

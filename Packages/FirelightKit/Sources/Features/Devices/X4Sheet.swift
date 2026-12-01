@@ -57,10 +57,16 @@ struct X4Sheet: View {
             switch x4.transfer {
             case .idle, .failed, .done:
                 Button {
-                    Task { await send() }
+                    Task { await send(overBluetooth: false) }
                 } label: {
-                    Label(L("Send to the reader"), systemImage: "arrow.up.doc")
+                    Label(L("Send over Wi-Fi"), systemImage: "wifi")
                 }
+                Button {
+                    Task { await send(overBluetooth: true) }
+                } label: {
+                    Label(L("Send over Bluetooth"), systemImage: "dot.radiowaves.left.and.right")
+                }
+                .disabled(x4.radio.saved == nil)
             case .preparing:
                 ProgressView(L("Preparing the book…"))
             case .uploading(let fraction):
@@ -83,15 +89,19 @@ struct X4Sheet: View {
         } header: {
             Text(L("Book"))
         } footer: {
-            Text(L("On the reader, open File Transfer and join the same Wi-Fi network as this phone."))
+            Text(L("Wi-Fi: on the reader, open File Transfer and join the same network as this phone, then scan its code in Settings. Bluetooth: on the reader, open File Transfer, then Receive via Bluetooth. Wi-Fi is much faster."))
         }
     }
 
-    private func send() async {
+    private func send(overBluetooth: Bool) async {
         guard let ebook = edition.ebook else { return }
         do {
             let file = try await environment.ebookFile(for: ebook)
-            await x4.send(ebookFile: file, title: ebook.title, audio: edition.audio, window: window)
+            if overBluetooth {
+                await x4.sendOverBluetooth(ebookFile: file, title: ebook.title, audio: edition.audio, window: window)
+            } else {
+                await x4.send(ebookFile: file, title: ebook.title, audio: edition.audio, window: window)
+            }
         } catch {
             x4.resetTransfer()
         }

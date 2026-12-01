@@ -46,6 +46,7 @@ public final class X4Radio: NSObject {
     @ObservationIgnored private var peripheral: CBPeripheral?
     @ObservationIgnored private var command: CBCharacteristic?
     @ObservationIgnored private var events: CBCharacteristic?
+    @ObservationIgnored private var fileCharacteristic: CBCharacteristic?
     @ObservationIgnored private var wantsConnection = false
     @ObservationIgnored private var sequence: UInt8 = 0
     @ObservationIgnored private let defaults: UserDefaults
@@ -57,6 +58,7 @@ public final class X4Radio: NSObject {
     private let serviceID = CBUUID(string: ReadAlongGATT.service)
     private let commandID = CBUUID(string: ReadAlongGATT.command)
     private let eventID = CBUUID(string: ReadAlongGATT.event)
+    private let fileID = CBUUID(string: ReadAlongGATT.file)
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -145,12 +147,30 @@ public final class X4Radio: NSObject {
         return true
     }
 
+    /// Writes one file frame if the link can take it right now. The caller asks
+    /// again later when this says no; CoreBluetooth drops a write it was not ready for.
+    public func writeFile(_ frame: Data) -> Bool {
+        guard let peripheral, let fileCharacteristic, state == .connected,
+              peripheral.canSendWriteWithoutResponse else { return false }
+        peripheral.writeValue(frame, for: fileCharacteristic, type: .withoutResponse)
+        return true
+    }
+
+    /// The largest single write the link takes, in bytes.
+    public var maximumWriteLength: Int {
+        peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 20
+    }
+
+    public var canSendFiles: Bool { fileCharacteristic != nil }
+    public var canWriteFile: Bool { state == .connected && peripheral?.canSendWriteWithoutResponse == true }
+
     // MARK: - Private
 
     private func resetLink() {
         peripheral = nil
         command = nil
         events = nil
+        fileCharacteristic = nil
         status = nil
     }
 
@@ -158,6 +178,7 @@ public final class X4Radio: NSObject {
         let wasConnected = state == .connected
         command = nil
         events = nil
+        fileCharacteristic = nil
         status = nil
         if wasConnected { onLink?(.disconnected) }
         if wantsConnection, let peripheral {
@@ -259,7 +280,7 @@ extension X4Radio: CBPeripheralDelegate {
         let peripheral = OnMain(peripheral)
         MainActor.assumeIsolated {
             guard let service = peripheral.value.services?.first(where: { $0.uuid == serviceID }) else { return }
-            peripheral.value.discoverCharacteristics([commandID, eventID], for: service)
+            peripheral.value.discoverCharacteristics([commandID, eventID, fileID], for: service)
         }
     }
 
@@ -272,6 +293,7 @@ extension X4Radio: CBPeripheralDelegate {
             for characteristic in service.value.characteristics ?? [] {
                 if characteristic.uuid == commandID { command = characteristic }
                 if characteristic.uuid == eventID { events = characteristic }
+                if characteristic.uuid == fileID { fileCharacteristic = characteristic }
             }
             if let events { peripheral.value.setNotifyValue(true, for: events) }
         }

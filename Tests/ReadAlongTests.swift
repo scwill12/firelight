@@ -872,3 +872,160 @@ struct X4ReaderCodeTests {
         #expect(X4ReaderCode.host(fromScanned: "") == nil)
     }
 }
+
+// MARK: - Sending files over Bluetooth
+
+@Suite("Sending a file over Bluetooth")
+struct FileSenderTests {
+    private func payload(_ count: Int) -> Data { Data((0..<count).map { UInt8(($0 * 7 + 3) % 251) }) }
+
+    /// Plays the reader's part: accepts in order, acknowledges every 8 KB, verifies at END.
+    private func run(_ sender: inout FileSender, dropping: Set<Int> = [], maxFrames: Int = 10_000) -> [FileAck.Status] {
+        var received = 0
+        var statuses: [FileAck.Status] = []
+        var dataFrame = 0
+        var announced = false
+        var resendAsked = false
+        var guardCount = 0
+        while sender.phase != .done, guardCount < maxFrames {
+            guardCount += 1
+            guard let frame = sender.nextFrame() else {
+                if case .failed = sender.phase { break }
+                sender.retransmit()
+                continue
+            }
+            switch frame[0] {
+            case 0x20:
+                announced = true
+                sender.handle(.init(id: sender.id, status: .ready, next: 0)); statuses.append(.ready)
+            case 0x21:
+                guard announced else { continue }
+                dataFrame += 1
+                let offset = Int(frame[2]) | Int(frame[3]) << 8 | Int(frame[4]) << 16 | Int(frame[5]) << 24
+                if dropping.contains(dataFrame) { continue }
+                if offset > received {
+                    if !resendAsked {
+                        resendAsked = true
+                        sender.handle(.init(id: sender.id, status: .resend, next: UInt32(received))); statuses.append(.resend)
+                    }
+                } else if offset == received {
+                    resendAsked = false
+                    let before = received / 8192
+                    received += frame.count - 6
+                    if received / 8192 > before {
+                        sender.handle(.init(id: sender.id, status: .progress, next: UInt32(received))); statuses.append(.progress)
+                    }
+                }
+            case 0x22:
+                if received == sender.totalBytes {
+                    sender.handle(.init(id: sender.id, status: .done, next: UInt32(received))); statuses.append(.done)
+                } else {
+                    sender.handle(.init(id: sender.id, status: .resend, next: UInt32(received))); statuses.append(.resend)
+                }
+            default: break
+            }
+        }
+        return statuses
+    }
+
+    @Test("BEGIN carries the size, checksum and name")
+    func begin() throws {
+        let data = payload(1000)
+        var sender = FileSender(kind: .book, name: "A.epub", data: data, id: 3, maxWrite: 185)
+        let first = sender.nextFrame()
+        let frame = try #require(first)
+        #expect(Array(frame[0..<3]) == [0x20, 3, 0])
+        #expect(Array(frame[3..<7]) == [0xE8, 0x03, 0, 0])
+        #expect(Array(frame[7..<11]) == { var w = ByteWriter(); w.u32(CRC32.checksum(data)); return w.bytes }())
+        #expect(frame[11] == 6)
+        #expect(String(decoding: frame[12...], as: UTF8.self) == "A.epub")
+        #expect(sender.nextFrame() == nil)
+    }
+
+    @Test("Nothing is sent until the reader says ready")
+    func waitsForReady() {
+        var sender = FileSender(kind: .map, name: "A.align", data: payload(500), id: 1, maxWrite: 185)
+        _ = sender.nextFrame()
+        #expect(sender.nextFrame() == nil)
+        sender.handle(.init(id: 1, status: .ready, next: 0))
+        #expect(sender.nextFrame()?[0] == 0x21)
+    }
+
+    @Test("A whole file goes across and is acknowledged done")
+    func wholeFile() {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(50_000), id: 1, maxWrite: 185)
+        let statuses = run(&sender)
+        #expect(sender.phase == .done)
+        #expect(sender.progress == 1)
+        #expect(statuses.last == .done)
+        #expect(statuses.filter { $0 == .progress }.count == 50_000 / 8192)
+    }
+
+    @Test("The window stops the sender running ahead of the acknowledgements")
+    func window() {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(200_000), id: 1, maxWrite: 185)
+        _ = sender.nextFrame()
+        sender.handle(.init(id: 1, status: .ready, next: 0))
+        var written = 0
+        while let frame = sender.nextFrame() { written += frame.count - 6 }
+        #expect(written >= FileSender.window)
+        #expect(written < FileSender.window + 185)
+        sender.handle(.init(id: 1, status: .progress, next: 8192))
+        #expect(sender.nextFrame() != nil)
+    }
+
+    @Test("Lost frames are resent from where the reader got to")
+    func resend() {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(30_000), id: 1, maxWrite: 185)
+        let statuses = run(&sender, dropping: [5, 6])
+        #expect(sender.phase == .done)
+        #expect(statuses.contains(.resend))
+    }
+
+    @Test("A refusal ends the transfer")
+    func refused() {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(100), id: 1, maxWrite: 185)
+        _ = sender.nextFrame()
+        sender.handle(.init(id: 1, status: .refused, next: 0))
+        #expect(sender.phase == .failed(.refused))
+        #expect(sender.nextFrame() == nil)
+    }
+
+    @Test("Acknowledgements for another transfer are ignored")
+    func otherTransfer() {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(100), id: 1, maxWrite: 185)
+        _ = sender.nextFrame()
+        sender.handle(.init(id: 9, status: .ready, next: 0))
+        #expect(sender.phase == .beginning)
+    }
+
+    @Test("Silence is answered by saying it again")
+    func retransmit() throws {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(100), id: 1, maxWrite: 185)
+        _ = sender.nextFrame()
+        sender.retransmit()
+        #expect(sender.nextFrame()?[0] == 0x20)
+        sender.handle(.init(id: 1, status: .ready, next: 0))
+        while sender.nextFrame() != nil {}
+        #expect(sender.phase == .finishing)
+        sender.retransmit()
+        #expect(sender.phase == .sending)
+        #expect(sender.nextFrame()?[0] == 0x21)
+    }
+
+    @Test("A frame never exceeds what the link can write")
+    func frameSize() {
+        var sender = FileSender(kind: .book, name: "A.epub", data: payload(5_000), id: 1, maxWrite: 100)
+        _ = sender.nextFrame()
+        sender.handle(.init(id: 1, status: .ready, next: 0))
+        while let frame = sender.nextFrame() { #expect(frame.count <= 100) }
+    }
+
+    @Test("File acknowledgements decode")
+    func ackWire() {
+        let ack = FileAck(id: 5, status: .progress, next: 0x01020304)
+        #expect(DeviceMessage.decode(DeviceMessage.fileAck(ack).encoded(seq: 0)) == .fileAck(ack))
+        #expect(DeviceMessage.decode(Data([0x90, 1, 99, 0, 0, 0, 0])) == nil)
+        #expect(Array(DeviceMessage.fileAck(ack).encoded(seq: 0)) == [0x90, 5, 1, 4, 3, 2, 1])
+    }
+}

@@ -133,10 +133,12 @@ public enum DeviceMessage: Sendable, Equatable {
 
     case status(DeviceStatus)
     case position(TextPosition, reason: Reason)
+    case fileAck(FileAck)
 
     enum Code {
         static let position: UInt8 = 0x80
         static let status: UInt8 = 0x81
+        static let fileAck: UInt8 = 0x90
     }
 
     public static func decode(_ data: Data) -> DeviceMessage? {
@@ -154,6 +156,10 @@ public enum DeviceMessage: Sendable, Equatable {
                 flags: DeviceStatus.Flags(rawValue: flags),
                 batteryPercent: battery <= 100 ? Int(battery) : nil
             ))
+        case Code.fileAck:
+            guard let id = reader.u8(), let raw = reader.u8(), let status = FileAck.Status(rawValue: raw),
+                  let next = reader.u32() else { return nil }
+            return .fileAck(FileAck(id: id, status: status, next: next))
         default:
             return nil
         }
@@ -168,6 +174,11 @@ public enum DeviceMessage: Sendable, Equatable {
             writer.u8(seq)
             writer.u8(reason.rawValue)
             position.write(to: &writer)
+        case .fileAck(let ack):
+            writer.u8(Code.fileAck)
+            writer.u8(ack.id)
+            writer.u8(ack.status.rawValue)
+            writer.u32(ack.next)
         case .status(let status):
             writer.u8(Code.status)
             writer.u8(PhoneMessage.protocolVersion)
@@ -185,4 +196,6 @@ public enum ReadAlongGATT {
     public static let command = "A4C8E80B-333A-48AE-AD83-328A72EF517D"
     /// Device to phone, notify.
     public static let event = "A4C8E80B-333A-48AE-AD83-328A72EF517E"
+    /// Phone to device, file frames, write without response. Present only while the reader is receiving.
+    public static let file = "A4C8E80B-333A-48AE-AD83-328A72EF517F"
 }
