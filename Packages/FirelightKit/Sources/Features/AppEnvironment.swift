@@ -1,5 +1,6 @@
 import ABSKit
 import DemoKit
+import DownloadKit
 import DesignSystem
 import LocalKit
 import Nuke
@@ -42,6 +43,8 @@ public final class AppEnvironment {
     public let reader: ReaderController
     /// Where the listener would be in the printed book.
     public let transcriber: TranscriberSettings
+    /// Fetches ebooks so that a locked phone does not stall them.
+    public let ebookDownloader = BackgroundEbookDownloader()
     /// Keeps sync checks going when the phone locks. Only the live environment has one.
     public private(set) var backgroundSync: BackgroundSync?
     public let followAlong: FollowAlongController
@@ -412,6 +415,23 @@ public final class AppEnvironment {
         let destination = try ReaderController.cacheURL(itemID: item.id, format: format)
         if FileManager.default.fileExists(atPath: destination.path(percentEncoded: false)) {
             return destination
+        }
+        // A background session first, so locking the phone does not stall it. If that cannot be used (the
+        // token has gone stale, or the server wants something a background session cannot send), the
+        // ordinary request below, which refreshes the token and sends everything the server needs.
+        if let server = session.activeServer, let baseURL = session.baseURL(for: server.id) {
+            let token = await session.factory.authStore(for: server.id).accessToken()
+            if let url = ABSEndpoint.mediaURL(baseURL: baseURL, contentPath: "/api/items/\(item.id)/ebook", accessToken: token) {
+                var request = URLRequest(url: url)
+                for (name, value) in session.customHeaders(for: server.id) { request.setValue(value, forHTTPHeaderField: name) }
+                do {
+                    return try await ebookDownloader.fetch(request, to: destination)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fall through to the foreground download.
+                }
+            }
         }
         return try await client.downloadEbook(itemID: item.id, to: destination)
     }

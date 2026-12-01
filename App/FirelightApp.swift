@@ -31,5 +31,9 @@ struct FirelightApp: App {
         .backgroundTask(.urlSession(BackgroundDownloadManager.sessionIdentifier)) {
             await environment.downloads.reload()
         }
+        // The same for ebooks, so one that finishes while the app is closed is still put in place.
+        .backgroundTask(.urlSession(BackgroundEbookDownloader.sessionIdentifier)) {
+            await environment.ebookDownloader.reattach()
+        }
     }
 }
