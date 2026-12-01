@@ -54,12 +54,41 @@ public final class X4ReadAlongController {
         case waitingForServer(progress: Double)
         case finished(AlignmentReport, SyncSource)
         case failed(String)
+        /// Nothing can reach this book's audio right now; downloading it would let it be checked.
+        case needsDownload
+    }
+
+    /// What the app's background support needs to hear about a check, so a check can carry on
+    /// after the phone locks. Kept as closures: the controller knows nothing about the system's API.
+    public struct BackgroundHooks {
+        public var begin: @MainActor (_ title: String) -> Void
+        public var report: @MainActor (_ done: Int, _ total: Int, _ subtitle: String) -> Void
+        public var end: @MainActor (_ success: Bool) -> Void
+        /// Ask the system for time later, to carry on queued checks that were cut off.
+        public var scheduleLater: @MainActor () -> Void
+
+        public init(
+            begin: @escaping @MainActor (String) -> Void,
+            report: @escaping @MainActor (Int, Int, String) -> Void,
+            end: @escaping @MainActor (Bool) -> Void,
+            scheduleLater: @escaping @MainActor () -> Void
+        ) {
+            self.begin = begin
+            self.report = report
+            self.end = end
+            self.scheduleLater = scheduleLater
+        }
     }
 
     /// How the pages the reader has drawn compare with the phone's own text.
     public private(set) var pageAgreement = PageAgreement()
 
     public private(set) var syncCheck: SyncCheck = .idle
+    /// Books waiting to be checked, in order. Saved, so the list survives the app being closed.
+    public private(set) var queuedChecks: [String] = []
+    /// How many clips an interrupted check had already listened to, when there is one to resume.
+    public private(set) var interruptedClips: Int?
+    @ObservationIgnored public var backgroundHooks: BackgroundHooks?
     /// The saved result for the book on the sheet, or nil if it has never been checked.
     public private(set) var syncReport: AlignmentReport?
 
@@ -101,6 +130,12 @@ public final class X4ReadAlongController {
         set { defaults.set(newValue, forKey: Self.offerKey) }
     }
 
+    /// Start a sync check when a book finishes downloading. Off unless the listener turns it on.
+    public var checksAfterDownload: Bool {
+        get { defaults.bool(forKey: Self.autoCheckKey) }
+        set { defaults.set(newValue, forKey: Self.autoCheckKey) }
+    }
+
     @ObservationIgnored private let player: PlaybackController
     @ObservationIgnored private let chapters: @MainActor (String) async -> [ABSChapter]
     @ObservationIgnored private let defaults: UserDefaults
@@ -121,6 +156,11 @@ public final class X4ReadAlongController {
     @ObservationIgnored private var lastFileActivity: TimeInterval = 0
     @ObservationIgnored private var jumpWatch: Task<Void, Never>?
     @ObservationIgnored private var checkTask: Task<Void, Never>?
+    @ObservationIgnored private var windowForItem: @MainActor (String) -> (start: Double, end: Double) = { _ in (0, 1) }
+    @ObservationIgnored private var downloadAudio: @MainActor (LibraryItemSummary) async -> String? = { _ in nil }
+    @ObservationIgnored private var queueRunner: Task<Void, Never>?
+    /// The listener pressed Stop, as opposed to the system taking the time back.
+    @ObservationIgnored private var stoppedByListener = false
     @ObservationIgnored private var pageCheck: PageTextCheck?
     @ObservationIgnored private var pageCheckBuild: Task<Void, Never>?
     @ObservationIgnored private var warnedAboutPages = false
@@ -131,6 +171,8 @@ public final class X4ReadAlongController {
         _ itemID: String, _ progress: @escaping @MainActor (Double) -> Void
     ) async throws -> RemoteTranscript? = { _, _ in nil }
 
+    private static let queueKey = "firelight.x4.syncQueue"
+    private static let autoCheckKey = "firelight.x4.checkAfterDownload"
     private static let hostKey = "firelight.x4.host"
     private static let offerKey = "firelight.x4.offerConnection"
     private static let neverKey = "firelight.x4.neverOffer"
@@ -150,6 +192,7 @@ public final class X4ReadAlongController {
         self.mapDirectory = mapDirectory
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("ReadAlong", isDirectory: true)
+        queuedChecks = defaults.stringArray(forKey: Self.queueKey) ?? []
         // A checked map took minutes of listening to make, so it lives where the
         // system will not clear it to free space, unlike the quick estimates.
         self.verifiedDirectory = verifiedDirectory
@@ -186,8 +229,12 @@ public final class X4ReadAlongController {
         audioTracks: @escaping @MainActor (String) async -> [SpeechClipTranscriber.Track] = { _ in [] },
         remoteTranscript: @escaping @MainActor (
             _ itemID: String, _ progress: @escaping @MainActor (Double) -> Void
-        ) async throws -> RemoteTranscript? = { _, _ in nil }
+        ) async throws -> RemoteTranscript? = { _, _ in nil },
+        windowForItem: @escaping @MainActor (String) -> (start: Double, end: Double) = { _ in (0, 1) },
+        downloadAudio: @escaping @MainActor (LibraryItemSummary) async -> String? = { _ in nil }
     ) {
+        self.windowForItem = windowForItem
+        self.downloadAudio = downloadAudio
         self.edition = edition
         self.ebookFile = ebookFile
         self.window = window
@@ -542,25 +589,72 @@ public final class X4ReadAlongController {
 
     // MARK: - Checking the sync
 
-    /// Reads the saved result for a book, if it has one, so the sheet can show it.
+    /// Reads the saved result for a book, and whether a check of it was cut short.
     public func loadSyncReport(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) {
-        let file = reportFile(audio: audio, bytes: Self.byteCount(ebookFile), window: window)
+        let bytes = Self.byteCount(ebookFile)
+        let file = reportFile(audio: audio, bytes: bytes, window: window)
         syncReport = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(AlignmentReport.self, from: $0) }
+        interruptedClips = loadCheckpoint(audio: audio, bytes: bytes, window: window)?.attempted.count
     }
 
-    /// Listens to the audiobook, finds what it says in the ebook, and makes the
-    /// map from that. Takes minutes; runs until it finishes or is cancelled.
+    /// Listens to the audiobook, finds what it says in the ebook, and makes the map from that. Takes
+    /// minutes. Progress is saved as it goes, so a check that is interrupted resumes from where it stopped.
     public func checkSync(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) {
         guard checkTask == nil else { return }
+        // On the list while it runs, so the system can carry it on later if it is cut short.
+        addToQueue(audio.id)
+        _ = launchCheck(audio: audio, ebookFile: ebookFile, window: window)
+    }
+
+    /// Throws away an interrupted check's progress and begins again.
+    public func restartSyncCheck(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) {
+        guard checkTask == nil else { return }
+        let bytes = Self.byteCount(ebookFile)
+        try? FileManager.default.removeItem(at: checkpointFile(audio: audio, bytes: bytes, window: window))
+        interruptedClips = nil
+        checkSync(audio: audio, ebookFile: ebookFile, window: window)
+    }
+
+    private func launchCheck(
+        audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)
+    ) -> Task<Void, Never> {
+        stoppedByListener = false
         syncCheck = .running(done: 0, total: 0, matched: 0, source: .onDevice)
-        // Locking the phone suspends the app and the check with it, so keep the screen on
-        // for as long as the check runs.
+        // Locking the phone suspends the app unless the system has been asked to let the check go on,
+        // so keep the screen on as well while it runs.
         setKeepsScreenOn(true)
-        checkTask = Task { [weak self] in
+        backgroundHooks?.begin(audio.title)
+        let task = Task { [weak self] in
             await self?.runSyncCheck(audio: audio, ebookFile: ebookFile, window: window)
-            self?.setKeepsScreenOn(false)
-            self?.checkTask = nil
+            self?.finishCheck(audioID: audio.id)
         }
+        checkTask = task
+        return task
+    }
+
+    private func finishCheck(audioID: String) {
+        setKeepsScreenOn(false)
+        var succeeded = false
+        switch syncCheck {
+        case .finished:
+            succeeded = true
+            removeFromQueue(audioID)
+        case .failed:
+            // A failure that retrying will not fix must not keep the queue waiting forever.
+            removeFromQueue(audioID)
+        case .idle:
+            if stoppedByListener {
+                // They asked it to stop: its progress is kept to resume by hand, but it is not run again unasked.
+                removeFromQueue(audioID)
+            } else {
+                // Cut off by the system: stays on the list, with its progress, to be carried on.
+                backgroundHooks?.scheduleLater()
+            }
+        case .needsDownload, .running, .waitingForServer:
+            break
+        }
+        backgroundHooks?.end(succeeded)
+        checkTask = nil
     }
 
     private func setKeepsScreenOn(_ on: Bool) {
@@ -569,12 +663,29 @@ public final class X4ReadAlongController {
         #endif
     }
 
-    public func cancelSyncCheck() {
+    /// Stops the check. `byListener` is false when the system is taking the time back (the background
+    /// task expired), in which case the check is kept on the list to carry on later.
+    public func cancelSyncCheck(byListener: Bool = true) {
+        stoppedByListener = byListener
         checkTask?.cancel()
+        queueRunner?.cancel()
     }
 
     public func resetSyncCheck() {
         if checkTask == nil { syncCheck = .idle }
+    }
+
+    // MARK: Saved progress
+
+    private func checkpointFile(audio: LibraryItemSummary, bytes: UInt32, window: (start: Double, end: Double)) -> URL {
+        verifiedDirectory.appendingPathComponent(checkedKey(audio: audio, bytes: bytes, window: window) + ".progress.json")
+    }
+
+    private func loadCheckpoint(
+        audio: LibraryItemSummary, bytes: UInt32, window: (start: Double, end: Double)
+    ) -> AlignmentVerifier.Checkpoint? {
+        (try? Data(contentsOf: checkpointFile(audio: audio, bytes: bytes, window: window)))
+            .flatMap { try? JSONDecoder().decode(AlignmentVerifier.Checkpoint.self, from: $0) }
     }
 
     /// The report is always kept. A map is kept only when it was built from matches: for a book the
@@ -595,6 +706,9 @@ public final class X4ReadAlongController {
         try JSONEncoder().encode(report).write(
             to: verifiedDirectory.appendingPathComponent(key + ".report.json"), options: .atomic
         )
+        // Finished: there is nothing left to resume.
+        try? FileManager.default.removeItem(at: checkpointFile(audio: audio, bytes: bytes, window: window))
+        interruptedClips = nil
     }
 
     private func runSyncCheck(audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)) async {
@@ -613,7 +727,9 @@ public final class X4ReadAlongController {
                     // A late report must not overwrite a check that was stopped or has moved on.
                     guard let self else { return }
                     switch self.syncCheck {
-                    case .running(_, _, _, .onDevice), .waitingForServer: self.syncCheck = .waitingForServer(progress: fraction)
+                    case .running(_, _, _, .onDevice), .waitingForServer:
+                        self.syncCheck = .waitingForServer(progress: fraction)
+                        self.backgroundHooks?.report(Int(fraction * 100), 100, L("Waiting for your server"))
                     default: break
                     }
                 })
@@ -654,7 +770,7 @@ public final class X4ReadAlongController {
                 }
                 let tracks = await audioTracks(audio.id)
                 guard !tracks.isEmpty else {
-                    syncCheck = .failed(L("Download the audiobook first, or connect to your server, so its audio can be checked."))
+                    syncCheck = .needsDownload
                     return
                 }
                 transcriber = SpeechClipTranscriber(tracks: tracks)
@@ -665,7 +781,14 @@ public final class X4ReadAlongController {
             }
 
             let captured = source
-            syncCheck = .running(done: 0, total: clips.count, matched: 0, source: source)
+            // Carry on from an earlier, interrupted run of this check when there is one.
+            let checkpointURL = checkpointFile(audio: audio, bytes: bytes, window: window)
+            let resume = source == .onDevice ? loadCheckpoint(audio: audio, bytes: bytes, window: window) : nil
+            syncCheck = .running(
+                done: resume?.attempted.count ?? 0, total: resume?.plan.count ?? clips.count,
+                matched: resume?.matchedClips ?? 0, source: source
+            )
+            try? FileManager.default.createDirectory(at: verifiedDirectory, withIntermediateDirectories: true)
             let output = try await AlignmentVerifier.run(
                 documents: estimate.book.documents,
                 estimate: estimate.map,
@@ -676,12 +799,20 @@ public final class X4ReadAlongController {
                 durationMs: durationMs,
                 epubBytes: bytes,
                 window: window,
+                resumingFrom: resume,
+                onCheckpoint: { checkpoint in
+                    // After every clip, so being cut off at any moment loses at most the clip in hand.
+                    if let data = try? JSONEncoder().encode(checkpoint) { try? data.write(to: checkpointURL, options: .atomic) }
+                },
                 progress: { progress in
                     Task { @MainActor [weak self] in
                         guard let self, case .running = self.syncCheck else { return }
                         self.syncCheck = .running(
                             done: progress.clipsDone, total: progress.clipsTotal,
                             matched: progress.clipsMatched, source: captured
+                        )
+                        self.backgroundHooks?.report(
+                            progress.clipsDone, progress.clipsTotal, L("\(progress.clipsMatched) clips matched")
                         )
                     }
                 }
@@ -692,8 +823,79 @@ public final class X4ReadAlongController {
             syncCheck = .finished(output.report, source)
         } catch is CancellationError {
             syncCheck = .idle
+            interruptedClips = loadCheckpoint(audio: audio, bytes: Self.byteCount(ebookFile), window: window)?.attempted.count
         } catch {
             syncCheck = .failed(L("The sync check could not finish."))
+        }
+    }
+
+    // MARK: Download, then check
+
+    /// Starts downloading the audiobook and puts it on the list to be checked when it arrives.
+    /// The download itself runs in the background, so this can be left and come back to.
+    public func downloadThenCheck(audio: LibraryItemSummary) async {
+        if let problem = await downloadAudio(audio) {
+            syncCheck = .failed(problem)
+            return
+        }
+        addToQueue(audio.id)
+        syncCheck = .idle
+        show(L("Downloading. The check will start when it finishes."))
+    }
+
+    // MARK: The queue
+
+    private func addToQueue(_ id: String) {
+        guard !queuedChecks.contains(id) else { return }
+        queuedChecks.append(id)
+        defaults.set(queuedChecks, forKey: Self.queueKey)
+    }
+
+    private func removeFromQueue(_ id: String) {
+        guard queuedChecks.contains(id) else { return }
+        queuedChecks.removeAll { $0 == id }
+        defaults.set(queuedChecks, forKey: Self.queueKey)
+    }
+
+    /// A book has finished downloading. With the setting on, and an ebook beside it, it is checked.
+    public func noteDownloaded(audioItemID id: String) async {
+        let waiting = queuedChecks.contains(id)
+        guard waiting || checksAfterDownload else { return }
+        guard await edition(id) != nil else { return }
+        addToQueue(id)
+        backgroundHooks?.scheduleLater()
+        runQueue()
+    }
+
+    /// Works through the list, one book at a time, until it is empty, something stops it, or the system
+    /// takes the time back. Safe to call whenever; does nothing while a check is already running.
+    public func runQueue() {
+        guard queueRunner == nil, checkTask == nil, !queuedChecks.isEmpty else { return }
+        queueRunner = Task { [weak self] in
+            await self?.drainQueue()
+            self?.queueRunner = nil
+        }
+    }
+
+    /// Runs the queue and returns when it is finished or stopped, for the system's background task to wait on.
+    public func runQueueToCompletion() async {
+        runQueue()
+        await queueRunner?.value
+    }
+
+    private func drainQueue() async {
+        var skipped: Set<String> = []
+        while !Task.isCancelled, let id = queuedChecks.first(where: { !skipped.contains($0) }) {
+            guard let book = await edition(id) else { removeFromQueue(id); continue }
+            // The ebook may have to be fetched, which needs the server; if it cannot be reached the book waits.
+            guard let file = try? await ebookFile(book.ebook) else { skipped.insert(id); continue }
+            let task = launchCheck(audio: book.audio, ebookFile: file, window: windowForItem(id))
+            await task.value
+            // Stopped, cut off, or waiting for a download: the rest of the list waits too.
+            switch syncCheck {
+            case .finished, .failed: continue
+            default: return
+            }
         }
     }
 

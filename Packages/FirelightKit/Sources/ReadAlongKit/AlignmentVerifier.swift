@@ -13,13 +13,31 @@ public protocol ClipTranscriber: Sendable {
 
 public enum AlignmentVerifier {
     /// A clip to listen to.
-    public struct Clip: Sendable, Equatable {
+    public struct Clip: Sendable, Equatable, Codable {
         public var startMs: UInt32
         public var lengthMs: UInt32
 
         public init(startMs: UInt32, lengthMs: UInt32) {
             self.startMs = startMs
             self.lengthMs = lengthMs
+        }
+    }
+
+    /// Everything a check has found so far, saved after each clip so a check that is interrupted
+    /// (the phone locks, the app is closed, the system runs out of patience) carries on from where it
+    /// stopped instead of starting again.
+    public struct Checkpoint: Sendable, Equatable, Codable {
+        /// The clips that will be listened to, fixed when the check began so a resumed one follows the same plan.
+        public var plan: [Clip]
+        public var attempted: [Clip]
+        public var fixes: [Fix]
+        public var matchedClips: Int
+
+        public init(plan: [Clip], attempted: [Clip] = [], fixes: [Fix] = [], matchedClips: Int = 0) {
+            self.plan = plan
+            self.attempted = attempted
+            self.fixes = fixes
+            self.matchedClips = matchedClips
         }
     }
 
@@ -90,13 +108,18 @@ public enum AlignmentVerifier {
         window: AlignmentBuilder.Window = (0, 1),
         refinerSettings: AlignmentRefiner.Settings = AlignmentRefiner.Settings(),
         gapFilling: Bool = true,
+        resumingFrom checkpoint: Checkpoint? = nil,
+        onCheckpoint: @Sendable (Checkpoint) -> Void = { _ in },
         progress: @Sendable (Progress) -> Void = { _ in }
     ) async throws -> Output {
         let book = BookWords(documents: documents)
         let matcher = TranscriptMatcher(book: book)
-        var fixes: [Fix] = []
-        var matchedClips = 0
-        var attempted: [Clip] = []
+        // A resumed check follows the plan it began with, and does not listen to a clip twice.
+        let clips = checkpoint?.plan ?? clips
+        var fixes: [Fix] = checkpoint?.fixes ?? []
+        var matchedClips = checkpoint?.matchedClips ?? 0
+        var attempted: [Clip] = checkpoint?.attempted ?? []
+        let alreadyHeard = Set(attempted.map(\.startMs))
 
         /// The nearest confirmed place at or before a moment, to aim the search near it.
         func confirmed(before time: UInt32) -> (timeMs: UInt32, wordIndex: Int)? {
@@ -107,8 +130,16 @@ public enum AlignmentVerifier {
             try Task.checkCancellation()
             let number = attempted.count
             attempted.append(clip)
-            // A clip the recogniser cannot read is a gap, not a failure of the whole run.
-            let heard = (try? await transcriber.words(startMs: clip.startMs, lengthMs: clip.lengthMs)) ?? []
+            // A clip the recogniser cannot read is a gap, not a failure of the whole run. A request to
+            // stop is not a clip failing, and must end the run.
+            var heard: [TimedWord] = []
+            do {
+                heard = try await transcriber.words(startMs: clip.startMs, lengthMs: clip.lengthMs)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                heard = []
+            }
             let latest = confirmed(before: clip.startMs)
             if let match = matcher.match(
                 words: heard, clipStartMs: clip.startMs,
@@ -126,9 +157,10 @@ public enum AlignmentVerifier {
                 }
             }
             progress(Progress(clipsDone: attempted.count, clipsTotal: max(planned, attempted.count), clipsMatched: matchedClips))
+            onCheckpoint(Checkpoint(plan: clips, attempted: attempted, fixes: fixes, matchedClips: matchedClips))
         }
 
-        for clip in clips { try await listen(to: clip, planned: clips.count) }
+        for clip in clips where !alreadyHeard.contains(clip.startMs) { try await listen(to: clip, planned: clips.count) }
 
         // A stretch where several clips in a row could not be matched (a noisy recording, a
         // passage the recogniser misheard) leaves the map to guess across it. Listen again inside
@@ -136,7 +168,8 @@ public enum AlignmentVerifier {
         if gapFilling {
             let clipLength = clips.first?.lengthMs ?? 20_000
             let budget = max(30, clips.count * 2 / 5)
-            var spent = 0
+            // A resumed check has already spent part of the budget on a second look.
+            var spent = max(attempted.count - clips.count, 0)
             for round in 0..<2 where spent < budget {
                 let times = fixes.map(\.timeMs).sorted()
                 var wanted: [Clip] = []

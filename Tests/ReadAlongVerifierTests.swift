@@ -866,3 +866,83 @@ struct FullAlignerTests {
         #expect(output.report.verdict == .verified)
     }
 }
+
+// MARK: - Carrying on after an interruption
+
+@Suite("Resuming a check")
+struct ResumeTests {
+    /// Lets a few clips through and then stops the whole check, as a locked phone would.
+    private final class Interrupter: ClipTranscriber, @unchecked Sendable {
+        let inner: FakeTranscriber
+        let after: Int
+        private let lock = NSLock()
+        private var calls = 0
+        private var heard: [UInt32] = []
+        init(inner: FakeTranscriber, after: Int) { self.inner = inner; self.after = after }
+        var clipsHeard: [UInt32] { lock.lock(); defer { lock.unlock() }; return heard }
+        private func record(_ startMs: UInt32) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            calls += 1
+            let stop = after > 0 && calls > after
+            if !stop { heard.append(startMs) }
+            return stop
+        }
+        func words(startMs: UInt32, lengthMs: UInt32) async throws -> [TimedWord] {
+            if record(startMs) { throw CancellationError() }
+            return try await inner.words(startMs: startMs, lengthMs: lengthMs)
+        }
+    }
+
+    private final class Saved: @unchecked Sendable {
+        private let lock = NSLock()
+        private var latest: AlignmentVerifier.Checkpoint?
+        var value: AlignmentVerifier.Checkpoint? { lock.lock(); defer { lock.unlock() }; return latest }
+        func set(_ checkpoint: AlignmentVerifier.Checkpoint) { lock.lock(); latest = checkpoint; lock.unlock() }
+    }
+
+    @Test func anInterruptedCheckFinishesWithTheSameMapAsAnUninterruptedOne() async throws {
+        let fixture = Fixture()
+        let estimate = try AlignmentBuilder.estimated(
+            documents: fixture.documents, durationMs: fixture.durationMs, epubBytes: 1
+        )
+        let clips = AlignmentVerifier.plan(durationMs: fixture.durationMs, chapterStartsMs: fixture.chapterStarts)
+
+        let straight = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            chapterStartsMs: fixture.chapterStarts, clips: clips, transcriber: fixture.transcriber(),
+            durationMs: fixture.durationMs, epubBytes: 1
+        )
+
+        // First attempt: cut off after 12 clips (the saved progress is what survives).
+        let saved = Saved()
+        let interrupter = Interrupter(inner: fixture.transcriber(), after: 12)
+        do {
+            _ = try await AlignmentVerifier.run(
+                documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+                chapterStartsMs: fixture.chapterStarts, clips: clips, transcriber: interrupter,
+                durationMs: fixture.durationMs, epubBytes: 1, onCheckpoint: { saved.set($0) }
+            )
+            Issue.record("expected the first run to be interrupted")
+        } catch is CancellationError {}
+        let checkpoint = try #require(saved.value)
+        #expect(checkpoint.attempted.count == 12)   // the clip being heard when the stop came is not counted
+
+        // The checkpoint survives being written down and read back.
+        let revived = try JSONDecoder().decode(
+            AlignmentVerifier.Checkpoint.self, from: try JSONEncoder().encode(checkpoint)
+        )
+        #expect(revived == checkpoint)
+
+        // Second attempt: carries on, listens to nothing twice, and ends where the straight run did.
+        let second = Interrupter(inner: fixture.transcriber(), after: 0)
+        let resumed = try await AlignmentVerifier.run(
+            documents: fixture.documents, estimate: estimate, chapterAnchors: [],
+            chapterStartsMs: fixture.chapterStarts, clips: [], transcriber: second,
+            durationMs: fixture.durationMs, epubBytes: 1, resumingFrom: revived
+        )
+        let alreadyDone = Set(revived.attempted.map(\.startMs))
+        #expect(second.clipsHeard.allSatisfy { !alreadyDone.contains($0) })
+        #expect(resumed.map == straight.map)
+        #expect(resumed.report == straight.report)
+    }
+}

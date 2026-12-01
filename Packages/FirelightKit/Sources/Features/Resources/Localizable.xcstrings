@@ -231,6 +231,17 @@
         }
       }
     },
+    "%lld clips matched" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld clips matched"
+          }
+        }
+      }
+    },
     "%lld couldn't be added." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -439,6 +450,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "A book counts when you finish it. Firelight keeps the count from your own listening history."
+          }
+        }
+      }
+    },
+    "A check was interrupted after %lld clips. It carries on from there." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A check was interrupted after %lld clips. It carries on from there."
           }
         }
       }
@@ -1722,6 +1744,17 @@
         }
       }
     },
+    "Check the sync after a download" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check the sync after a download"
+          }
+        }
+      }
+    },
     "Check this matches your server before trusting it." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2562,6 +2595,17 @@
         }
       }
     },
+    "Download, then check" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download, then check"
+          }
+        }
+      }
+    },
     "Downloaded" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2580,6 +2624,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Downloaded · %@)"
+          }
+        }
+      }
+    },
+    "Downloading. The check will start when it finishes." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading. The check will start when it finishes."
           }
         }
       }
@@ -3432,13 +3487,79 @@
         }
       }
     },
-    "Keep Firelight open until this finishes. Locking the phone pauses it." : {
+    "Resume the check" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keep Firelight open until this finishes. Locking the phone pauses it."
+            "value" : "Resume the check"
+          }
+        }
+      }
+    },
+    "Start over" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start over"
+          }
+        }
+      }
+    },
+    "This audiobook's audio can't be reached from here right now. Download it and the check will start when it arrives, even if you leave the app." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This audiobook's audio can't be reached from here right now. Download it and the check will start when it arrives, even if you leave the app."
+          }
+        }
+      }
+    },
+    "Waiting for your server" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for your server"
+          }
+        }
+      }
+    },
+    "Waiting in line to be checked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting in line to be checked"
+          }
+        }
+      }
+    },
+    "When a book with an ebook finishes downloading, check its sync automatically. It runs while Firelight is open, or when iOS gives it time in the background, usually while the phone charges. Off by default." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When a book with an ebook finishes downloading, check its sync automatically. It runs while Firelight is open, or when iOS gives it time in the background, usually while the phone charges. Off by default."
+          }
+        }
+      }
+    },
+    "You can lock the phone or leave Firelight. If the system stops the check, it carries on from where it was." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You can lock the phone or leave Firelight. If the system stops the check, it carries on from where it was."
           }
         }
       }

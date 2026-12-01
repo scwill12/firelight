@@ -15,6 +15,7 @@ struct X4SettingsView: View {
         Form {
             readerSection
             connectingSection
+            checkingSection
             wifiSection
             serverSection
         }
@@ -91,6 +92,19 @@ struct X4SettingsView: View {
             }
         } footer: {
             Text(L("When a paired X4 is around and the book playing has an ebook, Firelight asks whether to connect. You can also connect and disconnect from the player at any time."))
+        }
+    }
+
+    private var checkingSection: some View {
+        Section {
+            Toggle(L("Check the sync after a download"), isOn: Binding(
+                get: { x4.checksAfterDownload },
+                set: { x4.checksAfterDownload = $0 }
+            ))
+        } header: {
+            Text(L("Sync"))
+        } footer: {
+            Text(L("When a book with an ebook finishes downloading, check its sync automatically. It runs while Firelight is open, or when iOS gives it time in the background, usually while the phone charges. Off by default."))
         }
     }
 

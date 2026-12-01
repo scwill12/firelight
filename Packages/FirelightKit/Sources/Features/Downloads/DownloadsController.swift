@@ -18,6 +18,10 @@ public final class DownloadsController {
         didSet { Self.save(rules) }
     }
 
+    /// Called once for each book that finishes downloading, wherever the download was started and
+    /// including one that finished while the app was closed. A book that was already downloaded when
+    /// this was first used is not announced.
+    @ObservationIgnored public var onDownloaded: (@MainActor (String) -> Void)?
     @ObservationIgnored private let store: DownloadStore?
     @ObservationIgnored private let manager: BackgroundDownloadManager?
     @ObservationIgnored private let monitor = ConnectionMonitor()
@@ -50,6 +54,25 @@ public final class DownloadsController {
         }
         downloads = (try? await store.summaries(serverID: serverID)) ?? []
         totalBytes = downloads.reduce(0) { $0 + $1.bytesDownloaded }
+        announceNewlyDownloaded()
+    }
+
+    private static let announcedKey = "firelight.downloads.announced"
+
+    /// Tells `onDownloaded` about books that have finished since it last looked. The first time through,
+    /// everything already on the phone is recorded without a word, so turning on something that reacts
+    /// to downloads does not act on a whole library.
+    private func announceNewlyDownloaded() {
+        let defaults = AppGroup.defaults ?? .standard
+        let complete = Set(downloads.filter { $0.state.isComplete }.map(\.itemID))
+        guard let known = defaults.stringArray(forKey: Self.announcedKey) else {
+            defaults.set(Array(complete), forKey: Self.announcedKey)
+            return
+        }
+        let fresh = complete.subtracting(known)
+        guard !fresh.isEmpty else { return }
+        defaults.set(Array(complete.union(known)), forKey: Self.announcedKey)
+        for itemID in fresh.sorted() { onDownloaded?(itemID) }
     }
 
     public func state(forItemID itemID: String) -> DownloadState {

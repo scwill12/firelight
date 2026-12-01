@@ -42,6 +42,8 @@ public final class AppEnvironment {
     public let reader: ReaderController
     /// Where the listener would be in the printed book.
     public let transcriber: TranscriberSettings
+    /// Keeps sync checks going when the phone locks. Only the live environment has one.
+    public private(set) var backgroundSync: BackgroundSync?
     public let followAlong: FollowAlongController
 
     /// Sending books to an X4 Pro and reading along on it.
@@ -168,6 +170,9 @@ public final class AppEnvironment {
         wirePlaybackToDownloads()
         wireCoverCredentials()
         wireX4()
+        downloads.onDownloaded = { [weak self] itemID in
+            Task { @MainActor in await self?.x4.noteDownloaded(audioItemID: itemID) }
+        }
     }
 
     /// Gives the X4 controller what it needs from the rest of the app. Done here,
@@ -194,7 +199,15 @@ public final class AppEnvironment {
                 return try await client.waitForTranscript(itemID: itemID, sampled: sampled) { fraction in
                     Task { @MainActor in progress(fraction) }
                 }
-            }
+            },
+            windowForItem: { itemID in
+                // A calibrated book is checked against the part of the audio its text covers.
+                guard let stored = ReadingEditionStore().edition(forItemID: itemID),
+                      stored.startProgress >= 0, stored.endProgress <= 1, stored.startProgress < stored.endProgress
+                else { return (0, 1) }
+                return (stored.startProgress, stored.endProgress)
+            },
+            downloadAudio: { [weak self] audio in await self?.downloads.download(item: audio) }
         )
     }
 
@@ -627,12 +640,18 @@ public final class AppEnvironment {
         } catch {
             failure = "The database couldn't be opened."
         }
-        return AppEnvironment(
+        let environment = AppEnvironment(
             persistence: controller,
             persistenceFailureDetail: failure,
             keychain: KeychainStore(),
             device: DeviceIdentity.current()
         )
+        // The system's launch handlers have to be registered before the app finishes launching, once, so
+        // here and not in a screen. Previews and tests do not register them.
+        let sync = BackgroundSync(controller: environment.x4)
+        sync.register()
+        environment.backgroundSync = sync
+        return environment
     }
 
     public static func preview() -> AppEnvironment {

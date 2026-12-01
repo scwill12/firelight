@@ -67,7 +67,7 @@ struct X4Sheet: View {
                             .font(.footnote)
                             .foregroundStyle(Palette.secondaryText)
                     }
-                    Text(L("Keep Firelight open until this finishes. Locking the phone pauses it."))
+                    Text(L("You can lock the phone or leave Firelight. If the system stops the check, it carries on from where it was."))
                         .font(.footnote)
                         .foregroundStyle(Palette.secondaryText)
                 }
@@ -75,15 +75,42 @@ struct X4Sheet: View {
             case .waitingForServer(let progress):
                 ProgressView(value: progress) { Text(L("Your server is transcribing…")) }
                 Button(L("Stop"), role: .cancel) { x4.cancelSyncCheck() }
+            case .needsDownload:
+                Text(L("This audiobook's audio can't be reached from here right now. Download it and the check will start when it arrives, even if you leave the app."))
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondaryText)
+                Button {
+                    if let audio = edition.audio { Task { await x4.downloadThenCheck(audio: audio) } }
+                } label: {
+                    Label(L("Download, then check"), systemImage: "arrow.down.circle")
+                }
             case .idle, .failed, .finished:
                 if let report = x4.syncReport { reportRows(report) }
-                Button {
-                    Task { await check() }
-                } label: {
-                    Label(
-                        x4.syncReport == nil ? L("Check the sync") : L("Check again"),
-                        systemImage: "waveform.badge.magnifyingglass"
-                    )
+                if let audio = edition.audio, x4.queuedChecks.contains(audio.id) {
+                    Label(L("Waiting in line to be checked"), systemImage: "clock")
+                        .foregroundStyle(Palette.secondaryText)
+                }
+                if let done = x4.interruptedClips {
+                    Text(L("A check was interrupted after \(done) clips. It carries on from there."))
+                        .font(.footnote)
+                        .foregroundStyle(Palette.secondaryText)
+                    Button {
+                        Task { await check() }
+                    } label: {
+                        Label(L("Resume the check"), systemImage: "play.circle")
+                    }
+                    Button(L("Start over"), role: .destructive) {
+                        Task { await check(startOver: true) }
+                    }
+                } else {
+                    Button {
+                        Task { await check() }
+                    } label: {
+                        Label(
+                            x4.syncReport == nil ? L("Check the sync") : L("Check again"),
+                            systemImage: "waveform.badge.magnifyingglass"
+                        )
+                    }
                 }
                 if case .failed(let message) = x4.syncCheck {
                     Text(message).font(.footnote).foregroundStyle(Palette.destructive)
@@ -145,12 +172,16 @@ struct X4Sheet: View {
         }
     }
 
-    private func check() async {
+    private func check(startOver: Bool = false) async {
         guard let ebook = edition.ebook, let audio = edition.audio else { return }
         guard let file = try? await environment.ebookFile(for: ebook) else {
             return
         }
-        x4.checkSync(audio: audio, ebookFile: file, window: window)
+        if startOver {
+            x4.restartSyncCheck(audio: audio, ebookFile: file, window: window)
+        } else {
+            x4.checkSync(audio: audio, ebookFile: file, window: window)
+        }
     }
 
     private func loadReport() {

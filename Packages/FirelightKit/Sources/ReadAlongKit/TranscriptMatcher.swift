@@ -1,7 +1,7 @@
 import Foundation
 
 /// One word a recogniser heard, with when it was said.
-public struct TimedWord: Sendable, Equatable {
+public struct TimedWord: Sendable, Equatable, Codable {
     public var text: String
     /// Milliseconds from the start of the clip.
     public var startMs: UInt32
@@ -13,7 +13,7 @@ public struct TimedWord: Sendable, Equatable {
 }
 
 /// A moment of the audio and the place in the book the narrator is reading at it.
-public struct Fix: Sendable, Equatable {
+public struct Fix: Sendable, Equatable, Codable {
     public var timeMs: UInt32
     public var wordIndex: Int
     public var position: TextPosition

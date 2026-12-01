@@ -102,6 +102,12 @@
 	<array>
 		<string>audio</string>
 		<string>bluetooth-central</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.colewilliams.firelight.syncQueue</string>
+		<string>com.colewilliams.firelight.syncCheck.*</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>
