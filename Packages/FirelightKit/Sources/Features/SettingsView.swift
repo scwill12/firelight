@@ -203,6 +203,13 @@ public struct SettingsView: View {
 
     // MARK: - Library
 
+    /// Which devices are ready, or that none are, so the row answers
+    /// "is my reader set up?" without opening it.
+    private var devicesSummary: String {
+        let names = CompanionDevice.setUp(in: environment).map(\.name)
+        return names.isEmpty ? L("None set up") : names.joined(separator: ", ")
+    }
+
     private var librarySection: some View {
         Section {
             Toggle(isOn: $combineEditions) {
@@ -219,18 +226,13 @@ public struct SettingsView: View {
                 }
             }
             NavigationLink {
-                KindleDevicesView()
-            } label: {
-                Label(L("Kindles"), systemImage: "paperplane")
-            }
-            NavigationLink {
-                X4SettingsView()
+                ReadingDevicesView()
             } label: {
                 LabeledContent {
-                    Text(environment.x4.radio.saved?.name ?? L("Not set up"))
+                    Text(devicesSummary)
                         .foregroundStyle(Palette.secondaryText)
                 } label: {
-                    Label(L("X4 Pro reader"), systemImage: "e.square")
+                    Label(L("Reading devices"), systemImage: "e.square")
                 }
             }
             NavigationLink {

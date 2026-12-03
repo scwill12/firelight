@@ -23,13 +23,15 @@ struct ItemDetailView: View {
     @State private var isShowingReader = false
     @State private var isShowingExport = false
     @State private var isChoosingSend = false
+    /// The second step of sending an ebook: to a share sheet, or to a device.
+    @State private var isChoosingDestination = false
     @State private var isChoosingRead = false
     @State private var readStart: ReaderController.Start = .resume
     @State private var readsAlong = false
     @State private var isPreparingSend = false
     @State private var sendNotice: SendNotice?
     @State private var isShowingFollowAlong = false
-    @State private var isShowingX4 = false
+    @State private var deviceRequest: CompanionRequest?
     @State private var isShowingAddToList = false
     @State private var isConfirmingRemoval = false
     @State private var shareFiles: StagedShare?
@@ -146,23 +148,33 @@ struct ItemDetailView: View {
             }
             Button(L("Continue where I left off")) { openReader(.resume, along: false) }
             Button(L("From the beginning")) { openReader(.beginning, along: false) }
-            if edition?.ebook != nil {
-                Button(L("On an X4 Pro reader")) { isShowingX4 = true }
+            // Only devices the person has set up, so the list never offers
+            // one that cannot be reached.
+            ForEach(readingDevices) { device in
+                Button(L("Read along on \(device.name)")) {
+                    deviceRequest = CompanionRequest(device: device, purpose: .readAlong)
+                }
             }
             Button(L("Cancel"), role: .cancel) {}
         } message: {
             Text(L("Read along turns the page as the audiobook plays. Start where the audiobook is opens the ebook at the same place, and you can switch either way from the reader."))
         }
         .confirmationDialog(L("Send"), isPresented: $isChoosingSend, titleVisibility: .visible) {
-            Button(L("The ebook")) { isShowingExport = true }
-            if edition?.ebook != nil {
-                Button(L("The ebook, to an X4 Pro")) { isShowingX4 = true }
-            }
+            Button(L("The ebook")) { chooseEbookDestination() }
             Button(L("The audiobook")) { Task { await send(audio: true, ebook: false) } }
             Button(L("Both")) { Task { await send(audio: true, ebook: true) } }
             Button(L("Cancel"), role: .cancel) {}
         } message: {
             Text(L("The ebook can go to a Kindle or anywhere else. The audiobook and both are shared as files."))
+        }
+        .confirmationDialog(L("Send the ebook to"), isPresented: $isChoosingDestination, titleVisibility: .visible) {
+            Button(L("Kindle, Files or another app")) { isShowingExport = true }
+            ForEach(readingDevices) { device in
+                Button(device.name) {
+                    deviceRequest = CompanionRequest(device: device, purpose: .send)
+                }
+            }
+            Button(L("Cancel"), role: .cancel) {}
         }
         .alert(item: $sendNotice) { notice in
             switch notice {
@@ -193,8 +205,8 @@ struct ItemDetailView: View {
                 AddToListSheet(itemID: target.id, libraryID: target.libraryID)
             }
         }
-        .sheet(isPresented: $isShowingX4) {
-            if let edition { X4Sheet(edition: edition) }
+        .sheet(item: $deviceRequest) { request in
+            if let edition { CompanionSheet(request: request, edition: edition) }
         }
         .sheet(isPresented: $isShowingFollowAlong) {
             if let item {
@@ -555,6 +567,22 @@ struct ItemDetailView: View {
         return AudioTextSync.textProgression(audioProgress: audio.progressFraction, window: window)
     }
 
+    /// Devices that can take this book: set up, and only when there is an ebook.
+    private var readingDevices: [CompanionDevice] {
+        guard edition?.ebook != nil else { return [] }
+        return CompanionDevice.setUp(in: environment)
+    }
+
+    /// The second tap of sending an ebook. With no device set up there is
+    /// nothing to choose between, so it goes straight to the share sheet.
+    private func chooseEbookDestination() {
+        if readingDevices.isEmpty {
+            isShowingExport = true
+        } else {
+            isChoosingDestination = true
+        }
+    }
+
     /// What Send does depends on what the title has.
     private func sendTapped(_ item: LibraryItemSummary, edition: EditionSet) {
         let hasEbook = edition.ebook != nil
@@ -562,7 +590,7 @@ struct ItemDetailView: View {
         if hasEbook, hasAudio {
             isChoosingSend = true
         } else if hasEbook {
-            isShowingExport = true
+            chooseEbookDestination()
         } else {
             Task { await send(audio: true, ebook: false) }
         }

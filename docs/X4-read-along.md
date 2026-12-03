@@ -75,3 +75,31 @@ latest pages disagree. See the firmware's `docs/read-along.md`.
   text and the `bluetooth-central` background mode. The central is created
   only when the person first opens the X4 screens.
 - **Not verified on a device yet.** See the firmware repo's status notes.
+
+## The Kindle speaks the same protocol
+
+A jailbroken Paperwhite running Shelfbound (`/Users/colewilliams/Kindle OS`) is
+a second reader on the same Bluetooth service, byte for byte: the X4 service and
+characteristics, the same messages, the same `.align` map and the same
+`(spine, visible code points)` address. Firelight tells the two apart by the
+name they advertise (`Shelfbound` contains the word, an X4 does not), and
+`X4Radio` keeps one saved reader per kind, so pairing a Kindle never disturbs a
+paired X4.
+
+What differs, and why:
+
+- **No book transfer.** Shelfbound downloads the book from the server itself
+  (`books/<itemId>.epub`), so Firelight sends only the map, named
+  `<itemId>.align`. The Kindle compares the map's EPUB byte count with its own
+  file, and the phone's HELLO carries the size of the file it mapped.
+- **Opt-in on the device.** Read along is switched on from the reading menu.
+  Turning it on stops Amazon's `btmanagerd` so the controller is free; leaving
+  the book, or the launcher restarting after a crash, starts it again.
+- **One screen for both.** The book page's "Send" and "Read along" open a
+  `CompanionSheet` for whichever device is set up; with both paired, the player
+  control offers a menu of them instead of a button.
+
+Unverified until run on the device: the spine numbering agreeing between the
+phone's package reader and Shelfbound's for books with a broken manifest entry,
+the page-text check on a real page, and the time a page takes to paint on the
+Paperwhite's panel (the follower's lead is the firmware's 1.2 s default).

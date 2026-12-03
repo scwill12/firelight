@@ -3,53 +3,22 @@ import Persistence
 import ReadAlongKit
 import SwiftUI
 
-/// Sending a book to an X4 Pro and reading along on it, from the book's page.
-struct X4Sheet: View {
+/// Whether the page map for a book is exact, and the button that makes it so.
+/// One screen away from the device sheet, because most books never need it:
+/// the map is built when the book is sent, and this is where it is tested.
+struct X4SyncView: View {
     let edition: EditionSet
 
     @Environment(AppEnvironment.self) private var environment
-    @Environment(\.dismiss) private var dismiss
 
     private var x4: X4ReadAlongController { environment.x4 }
-
-    /// The calibration the listener already gave the print follow-along, if any,
-    /// so a foreword read aloud is not counted as text.
-    private var window: (start: Double, end: Double) {
-        environment.followAlong.edition?.audioWindow ?? (0, 1)
-    }
+    private var window: (start: Double, end: Double) { environment.audioWindow }
 
     var body: some View {
-        NavigationStack {
-            List {
-                readerSection
-                if edition.audio != nil, edition.ebook != nil { syncSection }
-                if edition.ebook != nil { sendSection }
-                if edition.audio != nil, edition.ebook != nil { readAlongSection }
-            }
-            .navigationTitle(Text(L("X4 Pro")))
+        List { syncSection }
+            .navigationTitle(Text(L("Page sync")))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button(L("Done")) { dismiss() } }
-            }
             .onAppear { loadReport() }
-        }
-    }
-
-    // MARK: - Reader
-
-    private var readerSection: some View {
-        Section {
-            NavigationLink {
-                X4SettingsView()
-            } label: {
-                LabeledContent {
-                    Text(x4.radio.saved?.name ?? L("Not set up"))
-                        .foregroundStyle(Palette.secondaryText)
-                } label: {
-                    Label(L("Reader"), systemImage: "e.square")
-                }
-            }
-        }
     }
 
     // MARK: - Checking the sync
@@ -116,8 +85,6 @@ struct X4Sheet: View {
                     Text(message).font(.footnote).foregroundStyle(Palette.destructive)
                 }
             }
-        } header: {
-            Text(L("Sync"))
         } footer: {
             Text(environment.transcriber.isConfigured
                  ? L("Your transcription server listens to the audiobook and sends back its words; Firelight sends it only the book's ID. If it cannot, this phone listens to short clips itself, and nothing is recorded or sent anywhere. Either way the page map is built here from where the words fall in the ebook.")
@@ -190,129 +157,5 @@ struct X4Sheet: View {
               let file = environment.cachedEbookFile(for: ebook)
         else { return }
         x4.loadSyncReport(audio: audio, ebookFile: file, window: window)
-    }
-
-    // MARK: - Sending
-
-    private var sendSection: some View {
-        Section {
-            switch x4.transfer {
-            case .idle, .failed, .done:
-                Button {
-                    Task { await send(overBluetooth: false) }
-                } label: {
-                    Label(L("Send over Wi-Fi"), systemImage: "wifi")
-                }
-                Button {
-                    Task { await send(overBluetooth: true) }
-                } label: {
-                    Label(L("Send over Bluetooth"), systemImage: "dot.radiowaves.left.and.right")
-                }
-                .disabled(x4.radio.saved == nil)
-            case .preparing:
-                ProgressView(L("Preparing the book…"))
-            case .uploading(let fraction):
-                ProgressView(value: fraction) { Text(L("Sending…")) }
-            }
-            switch x4.transfer {
-            case .done(let mapIncluded, let estimated):
-                if mapIncluded, let matches = x4.chapterMatches {
-                    Text(L("Matched \(matches.matched) of \(matches.total) chapters to the table of contents."))
-                        .font(.footnote)
-                        .foregroundStyle(Palette.secondaryText)
-                }
-                Text(mapIncluded
-                     ? (estimated
-                        ? L("Sent. The reader will turn pages by an estimate from the length of the text.")
-                        : L("Sent."))
-                     : L("Sent. There is no audiobook to follow, so no map was made."))
-                    .font(.footnote)
-                    .foregroundStyle(Palette.secondaryText)
-            case .failed(let message):
-                Text(message).font(.footnote).foregroundStyle(Palette.destructive)
-            default:
-                EmptyView()
-            }
-        } header: {
-            Text(L("Book"))
-        } footer: {
-            Text(L("Wi-Fi: on the reader, open File Transfer and join the same network as this phone, then scan its code in Settings. Bluetooth: on the reader, open File Transfer, then Receive via Bluetooth. Wi-Fi is much faster."))
-        }
-    }
-
-    private func send(overBluetooth: Bool) async {
-        guard let ebook = edition.ebook else { return }
-        do {
-            let file = try await environment.ebookFile(for: ebook)
-            if overBluetooth {
-                await x4.sendOverBluetooth(ebookFile: file, title: ebook.title, audio: edition.audio, window: window)
-            } else {
-                await x4.send(ebookFile: file, title: ebook.title, audio: edition.audio, window: window)
-            }
-        } catch {
-            x4.resetTransfer()
-        }
-    }
-
-    // MARK: - Reading along
-
-    private var readAlongSection: some View {
-        Section {
-            if x4.isReadingAlong {
-                LabeledContent(L("Reader"), value: stateText)
-                if let battery = x4.radio.status?.batteryPercent {
-                    LabeledContent(L("Battery"), value: "\(battery)%")
-                }
-                if x4.radio.status?.flags.contains(.mapStale) == true {
-                    Label(L("The reader has an older map. Send the book to it again for exact page turns."), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(Palette.destructive)
-                }
-                pageAgreementRow
-                Button(L("Stop reading along"), role: .destructive) { x4.stopReadAlong() }
-            } else {
-                Button {
-                    Task { await start() }
-                } label: {
-                    Label(L("Read along on the reader"), systemImage: "dot.radiowaves.left.and.right")
-                }
-                .disabled(x4.radio.saved == nil)
-            }
-            if let notice = x4.notice {
-                Text(notice).font(.footnote).foregroundStyle(Palette.destructive)
-            }
-        } header: {
-            Text(L("Read along"))
-        } footer: {
-            Text(L("Play the audiobook as usual. The reader turns its pages to match, and turning a page on the reader moves the audio."))
-        }
-    }
-
-    @ViewBuilder
-    private var pageAgreementRow: some View {
-        let tally = x4.pageAgreement
-        switch tally.verdict {
-        case .unknown:
-            EmptyView()
-        case .agrees:
-            LabeledContent(L("Page check"), value: L("\(tally.agreed) of \(tally.checked) pages agree"))
-        case .disagrees:
-            Label(L("The reader's pages don't line up with the book text. Sync may be off."), systemImage: "exclamationmark.triangle")
-                .foregroundStyle(Palette.destructive)
-        }
-    }
-
-    private var stateText: String {
-        switch x4.radio.state {
-        case .connected: L("Reader connected")
-        case .connecting, .scanning: L("Looking for the reader…")
-        case .unavailable: L("Bluetooth is unavailable")
-        case .idle: L("Not connected")
-        }
-    }
-
-    private func start() async {
-        guard let ebook = edition.ebook, let audio = edition.audio else { return }
-        guard let file = try? await environment.ebookFile(for: ebook) else { return }
-        await x4.startReadAlong(audio: audio, ebookFile: file, window: window)
     }
 }

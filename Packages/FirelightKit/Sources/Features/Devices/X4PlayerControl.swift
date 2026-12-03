@@ -34,19 +34,13 @@ struct X4PlayerControl: View {
     private var control: some View {
         switch x4.connection {
         case .off:
-            Button {
-                Task { await x4.connect() }
-            } label: {
-                capsule(symbol: "e.square", text: L("Connect to X4"), tint: primary.opacity(0.7))
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(L("Turns the pages on your X4 as the audiobook plays."))
+            offControl
 
         case .searching:
             Menu {
                 Button(L("Stop looking"), role: .cancel) { x4.disconnect() }
             } label: {
-                capsule(symbol: nil, text: L("Looking for your X4…"), tint: primary.opacity(0.7), isBusy: true)
+                capsule(symbol: nil, text: L("Looking for your \(name)…"), tint: primary.opacity(0.7), isBusy: true)
             }
 
         case .notFound:
@@ -54,7 +48,7 @@ struct X4PlayerControl: View {
                 Button { x4.retry() } label: { Label(L("Try again"), systemImage: "arrow.clockwise") }
                 Button(L("Stop looking"), role: .cancel) { x4.disconnect() }
             } label: {
-                capsule(symbol: "exclamationmark.circle", text: L("Can't find your X4"), tint: primary.opacity(0.7))
+                capsule(symbol: "exclamationmark.circle", text: L("Can't find your \(name)"), tint: primary.opacity(0.7))
             }
             .accessibilityHint(L("Make sure a book is open on it, with Read Along turned on."))
 
@@ -62,10 +56,10 @@ struct X4PlayerControl: View {
             Menu {
                 Section {
                     Button { x4.moveReaderHere() } label: {
-                        Label(L("Move the X4 to this point"), systemImage: "arrow.right.to.line")
+                        Label(L("Move the \(name) to this point"), systemImage: "arrow.right.to.line")
                     }
                     Button { x4.jumpToReader() } label: {
-                        Label(L("Jump to the X4's page"), systemImage: "arrow.left.to.line")
+                        Label(L("Jump to the \(name)'s page"), systemImage: "arrow.left.to.line")
                     }
                 }
                 Section {
@@ -76,16 +70,45 @@ struct X4PlayerControl: View {
             } label: {
                 capsule(symbol: "e.square.fill", text: connectedText, tint: accent)
             }
-            .accessibilityLabel(L("X4 connected"))
-            .accessibilityHint(L("Opens options for the X4."))
+            .accessibilityLabel(L("\(name) connected"))
+            .accessibilityHint(L("Opens options for the \(name)."))
         }
     }
 
     private var connectedText: String {
         if let battery = x4.radio.status?.batteryPercent {
-            return L("X4 connected · \(battery)%")
+            return L("\(name) connected · \(battery)%")
         }
-        return L("X4 connected")
+        return L("\(name) connected")
+    }
+
+    private var name: String { x4.readerName }
+
+    /// One button when one reader is paired; a menu of them when there are two,
+    /// so the choice is made at the moment it matters and never in Settings.
+    @ViewBuilder
+    private var offControl: some View {
+        let kinds = x4.radio.pairedKinds
+        if kinds.count > 1 {
+            Menu {
+                ForEach(kinds, id: \.self) { kind in
+                    Button { Task { await x4.connect(on: kind) } } label: {
+                        Label(kind.defaultName, systemImage: kind == .kindle ? "book.closed" : "e.square")
+                    }
+                }
+            } label: {
+                capsule(symbol: "dot.radiowaves.left.and.right", text: L("Read along on…"), tint: primary.opacity(0.7))
+            }
+            .accessibilityHint(L("Turns the pages on one of your readers as the audiobook plays."))
+        } else if let kind = kinds.first {
+            Button {
+                Task { await x4.connect(on: kind) }
+            } label: {
+                capsule(symbol: kind == .kindle ? "book.closed" : "e.square", text: L("Connect to \(kind.defaultName)"), tint: primary.opacity(0.7))
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(L("Turns the pages on your \(kind.defaultName) as the audiobook plays."))
+        }
     }
 
     private func capsule(symbol: String?, text: String, tint: Color, isBusy: Bool = false) -> some View {

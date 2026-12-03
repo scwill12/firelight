@@ -118,6 +118,12 @@ public final class X4ReadAlongController {
 
     public let radio: X4Radio
 
+    /// What the Kindle needs to be sent if it says it has no map. Set when a
+    /// session starts; the map goes once per session, so a transfer that
+    /// fails does not loop.
+    private var kindleMapSource: (file: URL, itemID: String, audio: LibraryItemSummary, window: (start: Double, end: Double))?
+    private var kindleMapAutoSent = false
+
     public var connection: Connection {
         guard isReadingAlong else { return .off }
         if radio.state == .connected { return .connected }
@@ -246,7 +252,7 @@ public final class X4ReadAlongController {
 
     /// Works out whether the playing book can be read along with, and keeps the answer.
     public func prepare(forAudioItemID id: String) async {
-        guard radio.saved != nil else {
+        guard !radio.pairedKinds.isEmpty else {
             eligibleBook = nil
             return
         }
@@ -256,23 +262,28 @@ public final class X4ReadAlongController {
         eligibleBook = await edition(id)
     }
 
-    /// Connects to the saved reader for the book that is playing.
-    public func connect() async {
-        guard let book = eligibleBook else { return }
+    /// Connects to a saved reader for the book that is playing: the one asked
+    /// for, else the one last used, else any that is paired.
+    public func connect(on kind: X4Radio.Kind? = nil) async {
+        guard let book = eligibleBook, let kind = kind ?? radio.pairedKinds.first else { return }
         guard let file = try? await ebookFile(book.ebook) else {
             show(L("Couldn't get the ebook. Check your connection."))
             return
         }
-        await startReadAlong(audio: book.audio, ebookFile: file, window: window())
+        await startReadAlong(
+            audio: book.audio, ebookFile: file, window: window(), on: kind, ebookItemID: book.ebook.id)
     }
 
     public func disconnect() { stopReadAlong() }
+
+    /// What the connected reader is called, for lines the person reads.
+    public var readerName: String { radio.active.defaultName }
 
     /// "Move the X4 to this point."
     public func moveReaderHere() {
         guard connection == .connected else { return }
         feed(.user(.moveReaderHere))
-        show(L("Moved the X4 to this point."))
+        show(L("Moved the \(deviceName) to this point."))
     }
 
     /// "Jump to the X4's page."
@@ -283,7 +294,7 @@ public final class X4ReadAlongController {
         jumpWatch = Task { [weak self] in
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
-            self?.show(L("The X4 didn't answer. Try again."))
+            if let self { show(L("The \(deviceName) didn't answer. Try again.")) }
         }
     }
 
@@ -291,7 +302,7 @@ public final class X4ReadAlongController {
     /// the listener said no to for good.
     public func considerOffering() async {
         guard ConnectionOffer.shouldAsk(
-            offersEnabled: offersConnections, hasPairedReader: radio.saved != nil, isReadingAlong: isReadingAlong,
+            offersEnabled: offersConnections, hasPairedReader: !radio.pairedKinds.isEmpty, isReadingAlong: isReadingAlong,
             isAlreadyAsking: offer != nil, itemID: player.itemID, askedThisLaunch: asked, refusedForGood: neverOffered
         ), let id = player.itemID else { return }
         await prepare(forAudioItemID: id)
@@ -414,6 +425,7 @@ public final class X4ReadAlongController {
     ) async {
         transfer = .preparing
         do {
+            radio.use(.x4)
             guard radio.saved != nil else { throw BluetoothFailure.notPaired }
             let bookName = X4Uploader.fileName(for: title, extension: "epub")
             var items: [(FileSender.Kind, String, Data)] = [(.book, bookName, try Data(contentsOf: ebookFile))]
@@ -438,6 +450,36 @@ public final class X4ReadAlongController {
                 done += Double(item.2.count)
             }
             transfer = .done(mapIncluded: items.count > 1, estimated: estimated)
+        } catch let failure as BluetoothFailure {
+            transfer = .failed(failure.message)
+        } catch is CancellationError {
+            transfer = .idle
+        } catch {
+            transfer = .failed(L("Couldn't prepare the book for the reader."))
+        }
+        activeSender = nil
+        if !isReadingAlong { radio.disconnect() }
+    }
+
+    /// The Kindle already has the book from the server, so only the page map
+    /// travels, named for the item the Kindle downloaded it under. The Kindle
+    /// compares the map's byte count with its own file and says if they differ.
+    public func sendMapToKindle(
+        ebookFile: URL, ebookItemID: String, audio: LibraryItemSummary, window: (start: Double, end: Double)
+    ) async {
+        transfer = .preparing
+        do {
+            radio.use(.kindle)
+            guard radio.saved != nil else { throw BluetoothFailure.notPaired }
+            let map = try await alignmentMap(epubFile: ebookFile, audio: audio, window: window)
+            let item = (FileSender.Kind.map, "\(ebookItemID).\(X4Uploader.mapExtension)", map.encoded())
+            try await connectForFiles()
+            try await transmit(
+                FileSender(kind: item.0, name: item.1, data: item.2, id: 1, maxWrite: radio.maximumWriteLength)
+            ) { [weak self] fraction in
+                self?.transfer = .uploading(fraction)
+            }
+            transfer = .done(mapIncluded: true, estimated: map.flags.contains(.estimated))
         } catch let failure as BluetoothFailure {
             transfer = .failed(failure.message)
         } catch is CancellationError {
@@ -903,9 +945,17 @@ public final class X4ReadAlongController {
 
     /// Starts following `audio` as it plays, and connects to the saved reader.
     public func startReadAlong(
-        audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double)
+        audio: LibraryItemSummary, ebookFile: URL, window: (start: Double, end: Double),
+        on kind: X4Radio.Kind = .x4, ebookItemID: String? = nil
     ) async {
         notice = nil
+        radio.use(kind)
+        kindleMapAutoSent = false
+        if kind == .kindle, let ebookItemID {
+            kindleMapSource = (ebookFile, ebookItemID, audio, window)
+        } else {
+            kindleMapSource = nil
+        }
         do {
             let map = try await alignmentMap(epubFile: ebookFile, audio: audio, window: window)
             session = ReadAlongSession(map: map, epubBytes: map.epubBytes)
@@ -1000,23 +1050,62 @@ public final class X4ReadAlongController {
         }
     }
 
+    /// What the connected reader is called in the person's own words.
+    private var deviceName: String { radio.active.defaultName }
+
     private func apply(_ notice: ReadAlongSession.Notice) {
         switch notice {
-        case .noMap: self.notice = L("The reader has no alignment map for this book. Send it again from Firelight.")
+        case .noMap:
+            if sendMapToKindleNow() {
+                self.notice = L("Sending the page map to the Kindle…")
+            } else {
+                self.notice = L("The reader has no alignment map for this book. Send it again from Firelight.")
+            }
         case .bookMismatch: self.notice = L("The book open on the reader isn't this one.")
         case .deviceStatus(let status):
-            if status.flags.contains(.bookMatches), !status.flags.contains(.mapStale) { self.notice = nil }
+            // The reader says in every status whether it holds a map. A Kindle
+            // without one is sent it here, since `.noMap` is only about the
+            // phone's own map.
+            if !status.flags.contains(.mapLoaded), sendMapToKindleNow() {
+                self.notice = L("Sending the page map to the Kindle…")
+            } else if status.flags.contains(.bookMatches), status.flags.contains(.mapLoaded),
+                      !status.flags.contains(.mapStale) {
+                self.notice = nil
+            }
         case .jumpedToReader:
             jumpWatch?.cancel()
-            show(L("Jumped to the X4's page."))
+            show(L("Jumped to the \(deviceName)'s page."))
         case .cannotAct:
             show(L("Not ready yet. Try again in a moment."))
         case .resynced:
-            show(L("The X4 had fallen behind. Moved it to the audio."))
+            show(L("The \(deviceName) had fallen behind. Moved it to the audio."))
         case .cannotKeepUp:
-            show(L("The X4 keeps falling out of step. Check the sync, then send the book again."))
+            show(L("The \(deviceName) keeps falling out of step. Check the sync, then send the book again."))
         case .mapStale:
-            self.notice = L("The reader has an older map. Send the book to it again for exact page turns.")
+            if sendMapToKindleNow() {
+                self.notice = L("Updating the Kindle's page map…")
+            } else {
+                self.notice = L("The reader has an older map. Send the book to it again for exact page turns.")
+            }
         }
+    }
+
+    /// A Kindle that says it has no map, or the wrong one, is sent the right
+    /// one over the link already open. Without it the Kindle turns pages from
+    /// the phone's coarse position alone and runs many seconds behind. Once
+    /// per session; true when a send was started.
+    private func sendMapToKindleNow() -> Bool {
+        guard radio.active == .kindle, let source = kindleMapSource, !kindleMapAutoSent else { return false }
+        switch transfer {
+        case .preparing, .uploading: return true
+        default: break
+        }
+        kindleMapAutoSent = true
+        Task { [weak self] in
+            await self?.sendMapToKindle(
+                ebookFile: source.file, ebookItemID: source.itemID, audio: source.audio, window: source.window)
+            if case .done = self?.transfer { self?.notice = nil }
+        }
+        return true
     }
 }

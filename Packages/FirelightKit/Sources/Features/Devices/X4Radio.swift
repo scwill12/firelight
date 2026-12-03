@@ -5,7 +5,9 @@ import ReadAlongKit
 
 /// The Bluetooth link to an X4 Pro, with the phone as central.
 ///
-/// One saved reader. Pairing is not Bluetooth bonding (the service needs no
+/// One saved reader per kind of device (an X4 Pro, a Kindle running Shelfbound),
+/// one of them active at a time. Both speak the same service, so one radio
+/// carries either; `use(_:)` says which. Pairing is not Bluetooth bonding (the service needs no
 /// encryption): it is the phone choosing which reader to talk to and
 /// remembering it, so that it reconnects by itself whenever the reader is in
 /// range with a book open.
@@ -15,9 +17,28 @@ import ReadAlongKit
 @MainActor
 @Observable
 public final class X4Radio: NSObject {
+    /// Which kind of reader. Told apart by the name it advertises, because
+    /// both offer the same service.
+    public enum Kind: String, CaseIterable, Sendable {
+        case x4
+        case kindle
+
+        public init(advertisedName name: String) {
+            self = name.lowercased().contains("shelfbound") ? .kindle : .x4
+        }
+
+        var defaultName: String { self == .kindle ? "Kindle" : "X4 Pro" }
+        /// The x4 keys are the original ones, so a reader paired before there
+        /// were two kinds is still paired.
+        var idKey: String { self == .x4 ? "firelight.x4.peripheral" : "firelight.kindle.peripheral" }
+        var nameKey: String { self == .x4 ? "firelight.x4.name" : "firelight.kindle.name" }
+    }
+
     public struct Reader: Identifiable, Hashable, Sendable {
         public let id: UUID
         public let name: String
+
+        public var kind: Kind { Kind(advertisedName: name) }
     }
 
     public enum State: Equatable, Sendable {
@@ -33,7 +54,10 @@ public final class X4Radio: NSObject {
 
     public private(set) var state: State = .idle
     public private(set) var discovered: [Reader] = []
-    public private(set) var saved: Reader?
+    /// The reader of the active kind, if it has been paired.
+    public var saved: Reader? { savedReaders[active] }
+    public private(set) var active: Kind = .x4
+    @ObservationIgnored private var scanKind: Kind?
     /// Battery and flags the reader last reported.
     public private(set) var status: DeviceStatus?
 
@@ -47,14 +71,14 @@ public final class X4Radio: NSObject {
     @ObservationIgnored private var command: CBCharacteristic?
     @ObservationIgnored private var events: CBCharacteristic?
     @ObservationIgnored private var fileCharacteristic: CBCharacteristic?
+    private var savedReaders: [Kind: Reader] = [:]
     @ObservationIgnored private var wantsConnection = false
     /// A scan asked for before Bluetooth finished starting; begun as soon as it does.
     @ObservationIgnored private var wantsScan = false
     @ObservationIgnored private var sequence: UInt8 = 0
     @ObservationIgnored private let defaults: UserDefaults
 
-    private static let savedIDKey = "firelight.x4.peripheral"
-    private static let savedNameKey = "firelight.x4.name"
+    private static let activeKey = "firelight.readalong.active"
     private static let restoreKey = "com.colewilliams.firelight.x4"
 
     private let serviceID = CBUUID(string: ReadAlongGATT.service)
@@ -65,8 +89,15 @@ public final class X4Radio: NSObject {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         super.init()
-        if let id = defaults.string(forKey: Self.savedIDKey).flatMap(UUID.init(uuidString:)) {
-            saved = Reader(id: id, name: defaults.string(forKey: Self.savedNameKey) ?? "X4 Pro")
+        for kind in Kind.allCases {
+            if let id = defaults.string(forKey: kind.idKey).flatMap(UUID.init(uuidString:)) {
+                savedReaders[kind] = Reader(id: id, name: defaults.string(forKey: kind.nameKey) ?? kind.defaultName)
+            }
+        }
+        if let raw = defaults.string(forKey: Self.activeKey), let kind = Kind(rawValue: raw), savedReaders[kind] != nil {
+            active = kind
+        } else if let first = Kind.allCases.first(where: { savedReaders[$0] != nil }) {
+            active = first
         }
     }
 
@@ -83,9 +114,28 @@ public final class X4Radio: NSObject {
         )
     }
 
-    /// Looks for readers advertising the read-along service.
-    public func scan() {
+    /// The reader paired for a kind, whether or not it is the active one.
+    public func saved(for kind: Kind) -> Reader? { savedReaders[kind] }
+
+    /// The kinds with a reader paired, the one in use first, so a menu lists
+    /// only what the person can actually connect to.
+    public var pairedKinds: [Kind] {
+        Kind.allCases.filter { savedReaders[$0] != nil }.sorted { $0 == active && $1 != active }
+    }
+
+    /// Makes `kind` the reader the radio talks to. A link to the other kind is dropped first.
+    public func use(_ kind: Kind) {
+        guard kind != active else { return }
+        disconnect()
+        active = kind
+        defaults.set(kind.rawValue, forKey: Self.activeKey)
+    }
+
+    /// Looks for readers advertising the read-along service. With a kind, only
+    /// readers of that kind are listed, so the Kindle's screen never offers an X4.
+    public func scan(for kind: Kind? = nil) {
         activate()
+        scanKind = kind
         discovered = []
         wantsScan = true
         // A central made a moment ago is still starting; the state callback begins the scan.
@@ -106,18 +156,26 @@ public final class X4Radio: NSObject {
 
     /// Picks a reader and remembers it.
     public func pair(_ reader: Reader) {
-        defaults.set(reader.id.uuidString, forKey: Self.savedIDKey)
-        defaults.set(reader.name, forKey: Self.savedNameKey)
-        saved = reader
+        let kind = reader.kind
+        defaults.set(reader.id.uuidString, forKey: kind.idKey)
+        defaults.set(reader.name, forKey: kind.nameKey)
+        savedReaders[kind] = reader
         stopScan()
+        use(kind)
         connect()
     }
 
-    public func forget() {
-        disconnect()
-        defaults.removeObject(forKey: Self.savedIDKey)
-        defaults.removeObject(forKey: Self.savedNameKey)
-        saved = nil
+    /// Forgets the reader of a kind (the active one by default).
+    public func forget(_ kind: Kind? = nil) {
+        let kind = kind ?? active
+        if kind == active { disconnect() }
+        defaults.removeObject(forKey: kind.idKey)
+        defaults.removeObject(forKey: kind.nameKey)
+        savedReaders[kind] = nil
+        if kind == active, let other = Kind.allCases.first(where: { savedReaders[$0] != nil }) {
+            active = other
+            defaults.set(other.rawValue, forKey: Self.activeKey)
+        }
     }
 
     /// Connects to the saved reader, and keeps trying: CoreBluetooth holds a
@@ -251,9 +309,9 @@ extension X4Radio: CBCentralManagerDelegate {
         let found = OnMain(peripheral)
         let localName = OnMain(advertisementData[CBAdvertisementDataLocalNameKey] as? String)
         MainActor.assumeIsolated {
-            let name = found.value.name ?? localName.value ?? "X4 Pro"
+            let name = found.value.name ?? localName.value ?? (scanKind ?? .x4).defaultName
             let reader = Reader(id: found.value.identifier, name: name)
-            if !discovered.contains(reader) { discovered.append(reader) }
+            if (scanKind == nil || reader.kind == scanKind), !discovered.contains(reader) { discovered.append(reader) }
             // A saved reader found while looking for it: take it.
             if state != .scanning, reader.id == saved?.id, wantsConnection {
                 central.value.stopScan()
